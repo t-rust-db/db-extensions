@@ -22,10 +22,9 @@ let result = cypher::run(&engine, "MATCH (a {id: 30})-[e]->(n) RETURN type(e), n
 `cypher::SCHEMA` holds the definition: `node(id, label, name)` and
 `edge(src, dst, kind, weight)`, the primary key serving outgoing edges and
 the index `edge_in` incoming ones. A property is a column, so add columns to
-add properties; an unknown property is a compile error. One catch: after
-`ADD COLUMN ... DEFAULT`, older rows read as null, not the default (t-rust-db/db-core#1086).
-sqlite3 reads and
-writes the same file.
+add properties; an unknown property is a compile error. After
+`ADD COLUMN ... DEFAULT`, older rows read the default, as in sqlite3. sqlite3
+reads and writes the same file.
 
 Binding needs only an index on `edge` that starts with `src` and one that
 starts with `dst`; a second column `kind` narrows the seek by type.
@@ -63,4 +62,5 @@ filtered node (found by scanning `node`), and follows the path from there.
 There is no cost model and no use of a `name` index. Speed against the SQL
 twins has not been measured.
 
-db-core is pinned to release `v0.246.0`, the first with `run_program`.
+db-core is pinned to release `v0.246.1`: `run_program` arrived in `v0.246.0`,
+and `v0.246.1` reads added defaults in older rows.
