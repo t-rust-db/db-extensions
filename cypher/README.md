@@ -23,8 +23,8 @@ let result = cypher::run(&engine, "MATCH (a {id: 30})-[e]->(n) RETURN type(e), n
 `edge(src, dst, kind, weight)`, the primary key serving outgoing edges and
 the index `edge_in` incoming ones. A property is a column, so add columns to
 add properties; an unknown property is a compile error. One catch: after
-`ADD COLUMN ... DEFAULT`, older rows read as null, not the default (a db-core
-bug, 1086 there). sqlite3 reads and
+`ADD COLUMN ... DEFAULT`, older rows read as null, not the default (t-rust-db/db-core#1086).
+sqlite3 reads and
 writes the same file.
 
 Binding needs only an index on `edge` that starts with `src` and one that
