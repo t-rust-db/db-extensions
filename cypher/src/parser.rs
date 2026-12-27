@@ -3,8 +3,8 @@
 //! Recursive descent over the tokens. Keywords are case-insensitive.
 
 use crate::ast::{
-    CompareOp, Direction, Expr, Item, Literal, NodePattern, OrderKey, Pattern, Predicate, Query,
-    RelPattern,
+    CompareOp, Direction, Expr, Item, Literal, NodePattern, Operand, OrderKey, Pattern, Predicate,
+    Query, RelPattern,
 };
 use crate::lexer::{tokenize, Token};
 use crate::Error;
@@ -255,14 +255,14 @@ impl Parser {
             let from = self.node()?;
             let rel = self.relationship()?;
             let to = self.node()?;
-            let bound = |n: NodePattern| match n {
+            let bare = |n: NodePattern| match n {
                 NodePattern {
-                    var: Some(var),
+                    var,
                     label: None,
                     properties,
                 } if properties.is_empty() => Ok(var),
                 _ => Err(Error::Parse(
-                    "a pattern in WHERE connects two bare variables".into(),
+                    "a pattern in WHERE takes no labels or properties".into(),
                 )),
             };
             if rel.var.is_some() {
@@ -270,11 +270,17 @@ impl Parser {
                     "a pattern in WHERE cannot name its relationship".into(),
                 ));
             }
+            let (from, to) = (bare(from)?, bare(to)?);
+            if from.is_none() && to.is_none() {
+                return Err(Error::Parse(
+                    "a pattern in WHERE names at least one end".into(),
+                ));
+            }
             return Ok(Predicate::Path {
                 negated,
-                from: bound(from)?,
+                from,
                 rel,
-                to: bound(to)?,
+                to,
             });
         }
         if negated {
@@ -296,11 +302,36 @@ impl Parser {
             var,
             property,
             op,
-            value: self.literal()?,
+            value: self.operand()?,
         })
     }
 
+    fn operand(&mut self) -> Result<Operand, Error> {
+        let dotted = matches!(
+            self.tokens.get(self.at.saturating_add(1)),
+            Some(Token::Punct("."))
+        );
+        if dotted && matches!(self.peek(), Some(Token::Word { .. })) {
+            let var = self.name()?;
+            self.require(".")?;
+            return Ok(Operand::Property(var, self.name()?));
+        }
+        Ok(Operand::Literal(self.literal()?))
+    }
+
     fn expr(&mut self) -> Result<Expr, Error> {
+        let first = self.term()?;
+        if !self.is("+") {
+            return Ok(first);
+        }
+        let mut terms = vec![first];
+        while self.eat("+") {
+            terms.push(self.term()?);
+        }
+        Ok(Expr::Sum(terms))
+    }
+
+    fn term(&mut self) -> Result<Expr, Error> {
         let name = self.name()?;
         if self.eat(".") {
             return Ok(Expr::Property(name, self.name()?));

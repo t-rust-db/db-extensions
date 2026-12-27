@@ -5,7 +5,11 @@
 
 use std::collections::HashMap;
 
-use crate::ast::{CompareOp, Direction, Expr, Literal, NodePattern, Predicate, Query, RelPattern};
+use db_core::vm::row::{affinity_of, Affinity};
+
+use crate::ast::{
+    CompareOp, Direction, Expr, Literal, NodePattern, Operand, Predicate, Query, RelPattern,
+};
 use crate::schema::{column, Graph};
 use crate::Error;
 
@@ -30,11 +34,20 @@ pub struct Step {
     pub kind: Option<String>,
 }
 
+/// A `WHERE` term between two properties.
+#[derive(Debug)]
+pub struct Comparison {
+    pub left: Source,
+    pub op: CompareOp,
+    pub right: Source,
+}
+
 #[derive(Debug)]
 pub struct PathTest {
     pub negated: bool,
     pub from: usize,
-    pub to: usize,
+    /// `None` is any node.
+    pub to: Option<usize>,
     pub direction: Direction,
     pub kind: Option<String>,
 }
@@ -49,6 +62,8 @@ pub enum Source {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Value {
     Column(Source),
+    /// An index into [`Bound::sums`].
+    Sum(usize),
     Count,
 }
 
@@ -68,7 +83,10 @@ pub struct Bound {
     pub anchor_id: Option<i64>,
     pub steps: Vec<Step>,
     pub rel_filters: Vec<Vec<Filter>>,
+    pub comparisons: Vec<Comparison>,
     pub paths: Vec<PathTest>,
+    /// The terms of each `+` expression.
+    pub sums: Vec<Vec<Source>>,
     pub outputs: Vec<Value>,
     pub columns: Vec<String>,
     pub sort: Vec<Sort>,
@@ -109,8 +127,39 @@ fn source(graph: &Graph, names: &Names, var: &str, property: &str) -> Result<Sou
     }
 }
 
-fn value(graph: &Graph, names: &Names, expr: &Expr) -> Result<Value, Error> {
+/// A term of `+`. Text is refused: Cypher would concatenate it, where the
+/// VM's `Add` would read it as a number.
+fn number(graph: &Graph, names: &Names, expr: &Expr) -> Result<Source, Error> {
+    let numeric = || Error::Compile(format!("+ takes numeric properties, not {}", title(expr)));
+    let Expr::Property(var, property) = expr else {
+        return Err(numeric());
+    };
+    let source = source(graph, names, var, property)?;
+    let (table, at) = match source {
+        Source::Node(_, at) => (&graph.node, at),
+        Source::Rel(_, at) => (&graph.edge, at),
+    };
+    match table.column_types.get(at).map(|t| affinity_of(t)) {
+        Some(Affinity::Integer | Affinity::Real | Affinity::Numeric) => Ok(source),
+        _ => Err(numeric()),
+    }
+}
+
+fn value(
+    graph: &Graph,
+    names: &Names,
+    sums: &mut Vec<Vec<Source>>,
+    expr: &Expr,
+) -> Result<Value, Error> {
     Ok(match expr {
+        Expr::Sum(terms) => {
+            let terms = terms
+                .iter()
+                .map(|t| number(graph, names, t))
+                .collect::<Result<_, _>>()?;
+            sums.push(terms);
+            Value::Sum(sums.len().saturating_sub(1))
+        }
         Expr::Property(var, property) => Value::Column(source(graph, names, var, property)?),
         Expr::Type(var) => match names.rels.get(var) {
             Some(&rel) => Value::Column(Source::Rel(rel, edge_column(graph, "kind")?)),
@@ -138,6 +187,7 @@ fn title(expr: &Expr) -> String {
         Expr::Type(var) => format!("type({var})"),
         Expr::Count(var) => format!("count({})", var.as_deref().unwrap_or("*")),
         Expr::Name(name) => name.clone(),
+        Expr::Sum(terms) => terms.iter().map(title).collect::<Vec<_>>().join(" + "),
     }
 }
 
@@ -218,6 +268,7 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
     }
 
     let mut rel_filters = vec![Vec::new(); rels.len()];
+    let mut comparisons = Vec::new();
     let mut paths = Vec::new();
     for predicate in &query.predicates {
         match predicate {
@@ -225,7 +276,17 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
                 var,
                 property,
                 op,
-                value,
+                value: Operand::Property(other, other_property),
+            } => comparisons.push(Comparison {
+                left: source(graph, &names, var, property)?,
+                op: *op,
+                right: source(graph, &names, other, other_property)?,
+            }),
+            Predicate::Compare {
+                var,
+                property,
+                op,
+                value: Operand::Literal(value),
             } => {
                 let (filters, column) = match source(graph, &names, var, property)? {
                     Source::Node(slot, column) => (nodes.get_mut(slot), column),
@@ -244,13 +305,26 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
                 from,
                 rel,
                 to,
-            } => paths.push(PathTest {
-                negated: *negated,
-                from: names.node(from)?,
-                to: names.node(to)?,
-                direction: rel.direction,
-                kind: rel.kind.clone(),
-            }),
+            } => {
+                let end = |v: &Option<String>| v.as_ref().map(|v| names.node(v)).transpose();
+                // Search from the named end.
+                let (from, to, direction) = match (end(from)?, end(to)?) {
+                    (Some(from), to) => (from, to, rel.direction),
+                    (None, Some(to)) => (to, None, reversed(rel.direction)),
+                    (None, None) => {
+                        return Err(Error::Compile(
+                            "a pattern in WHERE names at least one end".into(),
+                        ))
+                    }
+                };
+                paths.push(PathTest {
+                    negated: *negated,
+                    from,
+                    to,
+                    direction,
+                    kind: rel.kind.clone(),
+                });
+            }
         }
     }
 
@@ -295,10 +369,11 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
         .chain((0..position).rev().filter_map(|i| step(i, false)))
         .collect();
 
+    let mut sums = Vec::new();
     let mut outputs = Vec::new();
     let mut columns = Vec::new();
     for item in &query.items {
-        outputs.push(value(graph, &names, &item.expr)?);
+        outputs.push(value(graph, &names, &mut sums, &item.expr)?);
         columns.push(item.alias.clone().unwrap_or_else(|| title(&item.expr)));
     }
     let restricted = query.distinct || outputs.contains(&Value::Count);
@@ -317,7 +392,7 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
                     title(&key.expr)
                 )))
             }
-            None => value(graph, &names, &key.expr)?,
+            None => value(graph, &names, &mut sums, &key.expr)?,
         };
         sort.push(Sort {
             value,
@@ -333,7 +408,9 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
         anchor_id,
         steps,
         rel_filters,
+        comparisons,
         paths,
+        sums,
         outputs,
         columns,
         sort,

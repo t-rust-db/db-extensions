@@ -165,6 +165,98 @@ fn q5_two_hops() {
 }
 
 #[test]
+fn q6_three_hop_paths() {
+    on_both_layouts(&[(
+        "MATCH (a {id: 5})-[x]->(b)-[y]->(c)-[z]->(d)
+         RETURN a.id, b.id, c.id, d.id, x.weight + y.weight + z.weight AS total
+         ORDER BY a.id, b.id, c.id, d.id, total",
+        "SELECT a.src, a.dst, b.dst, c.dst, a.weight + b.weight + c.weight FROM edge a
+         JOIN edge b ON b.src = a.dst JOIN edge c ON c.src = b.dst
+         WHERE a.src = 5 ORDER BY 1, 2, 3, 4, 5;",
+    )]);
+}
+
+#[test]
+fn q7_triangles() {
+    on_both_layouts(&[(
+        "MATCH (a)-->(b)-->(c)-->(a) WHERE a.id < b.id AND a.id < c.id
+         RETURN a.id, b.id, c.id ORDER BY a.id, b.id, c.id",
+        "SELECT a.src, a.dst, b.dst FROM edge a JOIN edge b ON b.src = a.dst
+         JOIN edge c ON c.src = b.dst AND c.dst = a.src
+         WHERE a.src < a.dst AND a.src < b.dst ORDER BY 1, 2, 3;",
+    )]);
+}
+
+#[test]
+fn q8_common_neighbours() {
+    on_both_layouts(&[(
+        "MATCH (a)-->(t)<--(b) WHERE a.id < b.id
+         RETURN a.id, b.id, t.id ORDER BY a.id, b.id, t.id",
+        "SELECT a.src, b.src, a.dst FROM edge a JOIN edge b ON b.dst = a.dst AND a.src < b.src
+         ORDER BY 1, 2, 3;",
+    )]);
+}
+
+#[test]
+fn q9_label_pattern() {
+    on_both_layouts(&[(
+        "MATCH (u:user)-[e]->(s:service) RETURN u.name, s.name, type(e)
+         ORDER BY u.id, s.id, type(e)",
+        "SELECT u.name, s.name, e.kind FROM edge e
+         JOIN node u ON u.id = e.src JOIN node s ON s.id = e.dst
+         WHERE u.label = 'user' AND s.label = 'service' ORDER BY u.id, s.id, e.kind;",
+    )]);
+}
+
+#[test]
+fn q10_leaves_and_unnamed_ends() {
+    on_both_layouts(&[
+        (
+            "MATCH (n) WHERE NOT (n)-->() RETURN n.id, n.name ORDER BY n.id",
+            "SELECT id, name FROM node n
+             WHERE NOT EXISTS (SELECT 1 FROM edge e WHERE e.src = n.id) ORDER BY id;",
+        ),
+        (
+            "MATCH (n) WHERE NOT ()-[:skip]->(n) RETURN n.id ORDER BY n.id",
+            "SELECT id FROM node WHERE id NOT IN (SELECT dst FROM edge WHERE kind = 'skip')
+             ORDER BY id;",
+        ),
+        (
+            "MATCH (n) WHERE (n)-[:loop]-() RETURN n.id ORDER BY n.id",
+            "SELECT src FROM edge WHERE kind = 'loop' UNION
+             SELECT dst FROM edge WHERE kind = 'loop' ORDER BY 1;",
+        ),
+    ]);
+}
+
+#[test]
+fn sums_and_property_comparisons_with_nulls() {
+    let db = Db::new(
+        SCHEMA,
+        "ALTER TABLE node ADD COLUMN cores INTEGER;
+         INSERT INTO node VALUES (1, 'host', 'a', 8), (2, 'host', 'b', NULL), (3, 'host', 'c', 4);
+         INSERT INTO edge VALUES (1, 2, 'link', 1), (1, 3, 'link', 2);",
+    );
+    for (cypher, sql) in [
+        (
+            "MATCH (x)-[l]->(y) RETURN y.id, x.cores + y.cores + l.weight ORDER BY y.id",
+            "SELECT e.dst, x.cores + y.cores + e.weight FROM edge e
+             JOIN node x ON x.id = e.src JOIN node y ON y.id = e.dst ORDER BY 1;",
+        ),
+        (
+            "MATCH (x)-->(y) WHERE x.cores <> y.cores RETURN y.id",
+            "SELECT 3;",
+        ),
+        (
+            "MATCH (x)-[l]->(y) RETURN x.id + l.weight AS k, count(*) ORDER BY k",
+            "SELECT src + weight, COUNT(*) FROM edge GROUP BY 1 ORDER BY 1;",
+        ),
+    ] {
+        assert_twins(&db, cypher, sql);
+    }
+}
+
+#[test]
 fn types_labels_and_comparisons() {
     on_both_layouts(&[
         (
@@ -272,6 +364,8 @@ fn what_a_query_cannot_say_is_an_error() {
         "MATCH (a) RETURN b.id",
         "MATCH (a) RETURN DISTINCT a.id ORDER BY a.name",
         "MATCH (a)-[a]->(b) RETURN b.id",
+        "MATCH (a) RETURN a.name + a.id",
+        "MATCH (a) WHERE a.id < b.id RETURN a.id",
     ] {
         assert!(
             matches!(compile(&engine, query), Err(Error::Compile(_))),
@@ -283,6 +377,8 @@ fn what_a_query_cannot_say_is_an_error() {
         "MATCH (a)<-->(b) RETURN a.id",
         "MATCH (a)-[*1..3]->(b) RETURN a.id",
         "MATCH (a) RETURN a.id LIMIT -1",
+        "MATCH (a) WHERE NOT ()-->() RETURN a.id",
+        "MATCH (a) WHERE NOT (a)-->(:host) RETURN a.id",
     ] {
         assert!(
             matches!(compile(&engine, query), Err(Error::Parse(_))),

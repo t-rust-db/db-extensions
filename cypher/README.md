@@ -32,8 +32,8 @@ starts with `dst`; a second column `kind` narrows the seek by type.
 
 ```text
 MATCH (var:label {key: literal, ...}) -[var:kind]-> (...) ...
-[WHERE var.key <op> literal AND [NOT] (a)-[:kind]->(b) ...]
-RETURN [DISTINCT] var.key | type(var) | count(var) | count(*) [AS alias], ...
+[WHERE var.key <op> literal|var.key AND [NOT] (a)-[:kind]->(b|) ...]
+RETURN [DISTINCT] var.key [+ var.key ...] | type(var) | count(var) | count(*) [AS alias], ...
 [ORDER BY expr|alias [ASC|DESC], ...]
 [LIMIT n]
 ```
@@ -53,7 +53,7 @@ once, as in Cypher. `ORDER BY` puts null last ascending, as Cypher does
 
 ## What the spike shows, and what it does not
 
-The five first graph-sim queries, and a few more, return what their SQL twins
+graph-sim queries 1 to 10, and a few more, return what their SQL twins
 return in sqlite3, on two edge layouts.
 
 It does not plan: the search starts at a node with a literal `id`, else at a

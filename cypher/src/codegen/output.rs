@@ -108,8 +108,8 @@ impl Codegen<'_> {
     fn columns_of(&mut self, values: &[Value], first: i32) -> Result<(), Error> {
         let mut r = first;
         for value in values {
-            if let Value::Column(source) = value {
-                self.read(*source, r)?;
+            if *value != Value::Count {
+                self.compute(*value, r)?;
                 r = r.saturating_add(1);
             }
         }
@@ -135,9 +135,7 @@ impl Codegen<'_> {
             let sort = self.b.registers(query.sort.len());
             let mut r = sort;
             for key in &query.sort {
-                if let Value::Column(source) = key.value {
-                    self.read(source, r)?;
-                }
+                self.compute(key.value, r)?;
                 r = r.saturating_add(1);
             }
             self.deliver(sort)?;

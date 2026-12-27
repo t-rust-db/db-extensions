@@ -14,7 +14,7 @@ use crate::ast::{CompareOp, Direction, Literal, Query};
 use crate::schema::{column, Graph};
 use crate::{Compiled, Error};
 
-use bind::{Bound, Filter, PathTest, Source, Step};
+use bind::{Bound, Filter, PathTest, Source, Step, Value};
 use builder::{key, Builder, Label};
 use output::Output;
 
@@ -142,27 +142,52 @@ impl Codegen<'_> {
             let left = self.b.register();
             self.read(source(filter.column), left)?;
             let right = self.literal(&filter.value);
-            let opcode = match filter.op {
-                CompareOp::Eq | CompareOp::Ne => Opcode::Eq,
-                CompareOp::Lt => Opcode::Lt,
-                CompareOp::Le => Opcode::Le,
-                CompareOp::Gt => Opcode::Gt,
-                CompareOp::Ge => Opcode::Ge,
+            self.compare(left, filter.op, right, fail);
+        }
+        Ok(())
+    }
+
+    /// Jumps to `fail` unless `left <op> right`.
+    fn compare(&mut self, left: i32, op: CompareOp, right: i32, fail: Label) {
+        let opcode = match op {
+            CompareOp::Eq | CompareOp::Ne => Opcode::Eq,
+            CompareOp::Lt => Opcode::Lt,
+            CompareOp::Le => Opcode::Le,
+            CompareOp::Gt => Opcode::Gt,
+            CompareOp::Ge => Opcode::Ge,
+        };
+        let pass = self.b.label();
+        if op == CompareOp::Ne {
+            self.b.jump(Opcode::IsNull, left, fail, 0);
+            self.b.jump(Opcode::IsNull, right, fail, 0);
+            self.b.jump(Opcode::Eq, left, fail, right);
+        } else {
+            let collation = P4::CollSeq {
+                collation: Collation::Binary,
+                affinity: 0,
             };
-            let pass = self.b.label();
-            if filter.op == CompareOp::Ne {
-                self.b.jump(Opcode::IsNull, left, fail, 0);
-                self.b.jump(Opcode::IsNull, right, fail, 0);
-                self.b.jump(Opcode::Eq, left, fail, right);
-            } else {
-                let collation = P4::CollSeq {
-                    collation: Collation::Binary,
-                    affinity: 0,
-                };
-                self.b.jump_p4(opcode, left, pass, right, collation);
-                self.b.jump(Opcode::Goto, 0, fail, 0);
+            self.b.jump_p4(opcode, left, pass, right, collation);
+            self.b.jump(Opcode::Goto, 0, fail, 0);
+        }
+        self.b.place(pass);
+    }
+
+    /// Puts a returned or sorted value into `into`; a count is the output's.
+    fn compute(&mut self, value: Value, into: i32) -> Result<(), Error> {
+        let query = self.query;
+        match value {
+            Value::Column(source) => self.read(source, into)?,
+            Value::Sum(sum) => {
+                let terms = query.sums.get(sum).ok_or_else(internal)?;
+                let mut terms = terms.iter();
+                self.read(*terms.next().ok_or_else(internal)?, into)?;
+                for &term in terms {
+                    let r = self.b.register();
+                    self.read(term, r)?;
+                    self.b.emit(Opcode::Add, into, r, into);
+                }
             }
-            self.b.place(pass);
+            Value::Count => {}
         }
         Ok(())
     }
@@ -340,6 +365,12 @@ impl Codegen<'_> {
     fn matched(&mut self) -> Result<(), Error> {
         let skip = self.b.label();
         let query = self.query;
+        for comparison in &query.comparisons {
+            let (left, right) = (self.b.register(), self.b.register());
+            self.read(comparison.left, left)?;
+            self.read(comparison.right, right)?;
+            self.compare(left, comparison.op, right, skip);
+        }
         for path in &query.paths {
             self.path_test(path, skip)?;
         }
@@ -350,7 +381,7 @@ impl Codegen<'_> {
 
     fn path_test(&mut self, path: &PathTest, fail: Label) -> Result<(), Error> {
         let from = self.node(path.from)?;
-        let to = self.node(path.to)?;
+        let to = path.to.map(|slot| self.node(slot)).transpose()?;
         let found = self.b.label();
         let directions: &[Direction] = match path.direction {
             Direction::Either => &[Direction::Out, Direction::In],
@@ -368,7 +399,10 @@ impl Codegen<'_> {
             let next = self.b.label();
             let far = self.b.register();
             let edges = self.edges(from.rowid, direction, path.kind.as_deref(), rel, next, far)?;
-            self.b.jump(Opcode::Eq, far, found, to.rowid);
+            match to {
+                Some(to) => self.b.jump(Opcode::Eq, far, found, to.rowid),
+                None => self.b.jump(Opcode::Goto, 0, found, 0),
+            }
             self.close(edges, next);
         }
         if path.negated {

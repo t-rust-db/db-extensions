@@ -19,8 +19,8 @@ pub enum Token {
     Punct(&'static str),
 }
 
-const SINGLE: [&str; 13] = [
-    "(", ")", "[", "]", "{", "}", ":", ",", ".", "-", "=", "*", ";",
+const SINGLE: [&str; 14] = [
+    "(", ")", "[", "]", "{", "}", ":", ",", ".", "-", "=", "*", "+", ";",
 ];
 
 pub fn tokenize(source: &str) -> Result<Vec<Token>, Error> {

@@ -66,20 +66,29 @@ pub enum CompareOp {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Predicate {
-    /// `var.property <op> literal`.
+    /// `var.property <op> literal`, or `<op> var.property`.
     Compare {
         var: String,
         property: String,
         op: CompareOp,
-        value: Literal,
+        value: Operand,
     },
-    /// `[NOT] (from)-[:kind]->(to)` between two bound variables.
+    /// `[NOT] (from)-[:kind]->(to)`: each end a bound variable, or `()` for
+    /// any node, though not both.
     Path {
         negated: bool,
-        from: String,
+        from: Option<String>,
         rel: RelPattern,
-        to: String,
+        to: Option<String>,
     },
+}
+
+/// What a property is compared with.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operand {
+    Literal(Literal),
+    /// `var.property`.
+    Property(String, String),
 }
 
 /// Something a query returns or sorts by.
@@ -87,6 +96,8 @@ pub enum Predicate {
 pub enum Expr {
     /// `var.property`.
     Property(String, String),
+    /// `a + b + ...`: two or more terms.
+    Sum(Vec<Expr>),
     /// `type(var)`.
     Type(String),
     /// `count(var)`, or `count(*)` when there is no variable.
