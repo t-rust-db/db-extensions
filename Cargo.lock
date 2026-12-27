@@ -11,5 +11,5 @@ dependencies = [
 
 [[package]]
 name = "db-core"
-version = "0.245.1"
-source = "git+https://github.com/t-rust-db/db-core?rev=f213835dbe47e48164048049dabaf00fb54ceb13#f213835dbe47e48164048049dabaf00fb54ceb13"
+version = "0.246.0"
+source = "git+https://github.com/t-rust-db/db-core?tag=v0.246.0#06fe281530a5fdcae9d7b6b6ef6cb64ebd9155b5"

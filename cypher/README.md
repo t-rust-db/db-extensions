@@ -9,7 +9,9 @@ text -> lexer -> parser -> AST -> bind to the graph tables -> codegen
 ```
 
 ```rust
-let engine = db_core::engine::row::RowEngine::open(path)?;
+use db_core::engine::{row::RowEngine, Engine};
+
+let engine = RowEngine::open(path)?;
 let result = cypher::run(&engine, "MATCH (a {id: 30})-[e]->(n) RETURN type(e), n.name")?;
 ```
 
@@ -59,5 +61,4 @@ filtered node (found by scanning `node`), and follows the path from there.
 There is no cost model and no use of a `name` index. Speed against the SQL
 twins has not been measured.
 
-db-core is pinned to a commit of the `run_program` pull request
-(t-rust-db/db-core#1085); repin to a release tag once that is merged.
+db-core is pinned to release `v0.246.0`, the first with `run_program`.
