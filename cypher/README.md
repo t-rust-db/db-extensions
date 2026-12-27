@@ -62,5 +62,5 @@ filtered node (found by scanning `node`), and follows the path from there.
 There is no cost model and no use of a `name` index. Speed against the SQL
 twins has not been measured.
 
-db-core is pinned to release `v0.246.1`: `run_program` arrived in `v0.246.0`,
-and `v0.246.1` reads added defaults in older rows.
+db-core is pinned to release `v0.246.2`: `run_program` arrived in `v0.246.0`,
+and `v0.246.2` reads added defaults in older rows.
