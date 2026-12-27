@@ -1,0 +1,325 @@
+// Copyright 2026 Schuberg Philis
+// SPDX-License-Identifier: Apache-2.0
+//! Recursive descent over the tokens. Keywords are case-insensitive.
+
+use crate::ast::{
+    CompareOp, Direction, Expr, Item, Literal, NodePattern, OrderKey, Pattern, Predicate, Query,
+    RelPattern,
+};
+use crate::lexer::{tokenize, Token};
+use crate::Error;
+
+/// Parses one query.
+///
+/// # Errors
+///
+/// [`Error::Parse`] when the text is outside the supported subset.
+pub fn parse(source: &str) -> Result<Query, Error> {
+    let mut p = Parser {
+        tokens: tokenize(source)?,
+        at: 0,
+    };
+    let query = p.query()?;
+    p.eat(";");
+    if p.peek().is_some() {
+        return Err(p.expected("the end of the query"));
+    }
+    Ok(query)
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    at: usize,
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.at)
+    }
+
+    fn advance(&mut self) -> Option<Token> {
+        let token = self.tokens.get(self.at).cloned();
+        self.at = self.at.saturating_add(1);
+        token
+    }
+
+    fn expected(&self, what: &str) -> Error {
+        let found = match self.peek() {
+            Some(Token::Word { text, .. }) => format!("`{text}`"),
+            Some(Token::Int(i)) => i.to_string(),
+            Some(Token::Real(r)) => r.to_string(),
+            Some(Token::Text(t)) => format!("'{t}'"),
+            Some(Token::Punct(p)) => format!("`{p}`"),
+            None => "the end of the query".to_string(),
+        };
+        Error::Parse(format!("expected {what}, found {found}"))
+    }
+
+    fn is(&self, punct: &str) -> bool {
+        matches!(self.peek(), Some(Token::Punct(p)) if *p == punct)
+    }
+
+    fn eat(&mut self, punct: &str) -> bool {
+        let found = self.is(punct);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn require(&mut self, punct: &str) -> Result<(), Error> {
+        if self.eat(punct) {
+            Ok(())
+        } else {
+            Err(self.expected(&format!("`{punct}`")))
+        }
+    }
+
+    fn keyword(&mut self, keyword: &str) -> bool {
+        let found = matches!(
+            self.peek(),
+            Some(Token::Word { text, quoted: false }) if text.eq_ignore_ascii_case(keyword)
+        );
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    fn require_keyword(&mut self, keyword: &str) -> Result<(), Error> {
+        if self.keyword(keyword) {
+            Ok(())
+        } else {
+            Err(self.expected(keyword))
+        }
+    }
+
+    fn name(&mut self) -> Result<String, Error> {
+        match self.peek() {
+            Some(Token::Word { text, .. }) => {
+                let text = text.clone();
+                self.advance();
+                Ok(text)
+            }
+            _ => Err(self.expected("a name")),
+        }
+    }
+
+    fn optional_name(&mut self) -> Option<String> {
+        self.name().ok()
+    }
+
+    fn literal(&mut self) -> Result<Literal, Error> {
+        if self.keyword("null") {
+            return Ok(Literal::Null);
+        }
+        let negative = self.eat("-");
+        let literal = match self.peek() {
+            Some(Token::Int(i)) => Literal::Int(if negative { i.saturating_neg() } else { *i }),
+            Some(Token::Real(r)) => Literal::Real(if negative { -r } else { *r }),
+            Some(Token::Text(t)) if !negative => Literal::Text(t.clone()),
+            _ => return Err(self.expected("a literal")),
+        };
+        self.advance();
+        Ok(literal)
+    }
+
+    fn query(&mut self) -> Result<Query, Error> {
+        self.require_keyword("match")?;
+        let pattern = self.pattern()?;
+        let mut predicates = Vec::new();
+        if self.keyword("where") {
+            loop {
+                predicates.push(self.predicate()?);
+                if !self.keyword("and") {
+                    break;
+                }
+            }
+        }
+        self.require_keyword("return")?;
+        let distinct = self.keyword("distinct");
+        let mut items = Vec::new();
+        loop {
+            let expr = self.expr()?;
+            let alias = if self.keyword("as") {
+                Some(self.name()?)
+            } else {
+                None
+            };
+            items.push(Item { expr, alias });
+            if !self.eat(",") {
+                break;
+            }
+        }
+        let mut order_by = Vec::new();
+        if self.keyword("order") {
+            self.require_keyword("by")?;
+            loop {
+                let expr = self.expr()?;
+                let descending = self.keyword("desc") || self.keyword("descending");
+                if !descending && !self.keyword("asc") {
+                    self.keyword("ascending");
+                }
+                order_by.push(OrderKey { expr, descending });
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        let limit = if self.keyword("limit") {
+            match self.literal()? {
+                Literal::Int(n) => Some(
+                    u32::try_from(n)
+                        .ok()
+                        .filter(|n| i32::try_from(*n).is_ok())
+                        .ok_or_else(|| Error::Parse(format!("LIMIT {n} is out of range")))?,
+                ),
+                _ => return Err(Error::Parse("LIMIT takes a whole number".into())),
+            }
+        } else {
+            None
+        };
+        Ok(Query {
+            pattern,
+            predicates,
+            distinct,
+            items,
+            order_by,
+            limit,
+        })
+    }
+
+    fn pattern(&mut self) -> Result<Pattern, Error> {
+        let start = self.node()?;
+        let mut steps = Vec::new();
+        while self.is("-") || self.is("<") {
+            let rel = self.relationship()?;
+            steps.push((rel, self.node()?));
+        }
+        Ok(Pattern { start, steps })
+    }
+
+    fn node(&mut self) -> Result<NodePattern, Error> {
+        self.require("(")?;
+        let mut node = NodePattern {
+            var: self.optional_name(),
+            ..NodePattern::default()
+        };
+        if self.eat(":") {
+            node.label = Some(self.name()?);
+        }
+        if self.eat("{") {
+            loop {
+                let key = self.name()?;
+                self.require(":")?;
+                node.properties.push((key, self.literal()?));
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.require("}")?;
+        }
+        self.require(")")?;
+        Ok(node)
+    }
+
+    fn relationship(&mut self) -> Result<RelPattern, Error> {
+        let left = self.eat("<");
+        self.require("-")?;
+        let (mut var, mut kind) = (None, None);
+        if self.eat("[") {
+            var = self.optional_name();
+            if self.eat(":") {
+                kind = Some(self.name()?);
+            }
+            self.require("]")?;
+        }
+        self.require("-")?;
+        let right = self.eat(">");
+        let direction = match (left, right) {
+            (false, true) => Direction::Out,
+            (true, false) => Direction::In,
+            (false, false) => Direction::Either,
+            (true, true) => return Err(Error::Parse("an arrow points one way".into())),
+        };
+        Ok(RelPattern {
+            var,
+            kind,
+            direction,
+        })
+    }
+
+    fn predicate(&mut self) -> Result<Predicate, Error> {
+        let negated = self.keyword("not");
+        if self.is("(") {
+            let from = self.node()?;
+            let rel = self.relationship()?;
+            let to = self.node()?;
+            let bound = |n: NodePattern| match n {
+                NodePattern {
+                    var: Some(var),
+                    label: None,
+                    properties,
+                } if properties.is_empty() => Ok(var),
+                _ => Err(Error::Parse(
+                    "a pattern in WHERE connects two bare variables".into(),
+                )),
+            };
+            if rel.var.is_some() {
+                return Err(Error::Parse(
+                    "a pattern in WHERE cannot name its relationship".into(),
+                ));
+            }
+            return Ok(Predicate::Path {
+                negated,
+                from: bound(from)?,
+                rel,
+                to: bound(to)?,
+            });
+        }
+        if negated {
+            return Err(Error::Parse("NOT applies to a pattern only".into()));
+        }
+        let var = self.name()?;
+        self.require(".")?;
+        let property = self.name()?;
+        let op = match self.advance() {
+            Some(Token::Punct("=")) => CompareOp::Eq,
+            Some(Token::Punct("<>")) => CompareOp::Ne,
+            Some(Token::Punct("<")) => CompareOp::Lt,
+            Some(Token::Punct("<=")) => CompareOp::Le,
+            Some(Token::Punct(">")) => CompareOp::Gt,
+            Some(Token::Punct(">=")) => CompareOp::Ge,
+            _ => return Err(Error::Parse("expected a comparison".into())),
+        };
+        Ok(Predicate::Compare {
+            var,
+            property,
+            op,
+            value: self.literal()?,
+        })
+    }
+
+    fn expr(&mut self) -> Result<Expr, Error> {
+        let name = self.name()?;
+        if self.eat(".") {
+            return Ok(Expr::Property(name, self.name()?));
+        }
+        if !self.eat("(") {
+            return Ok(Expr::Name(name));
+        }
+        let expr = if name.eq_ignore_ascii_case("type") {
+            Expr::Type(self.name()?)
+        } else if name.eq_ignore_ascii_case("count") {
+            if self.eat("*") {
+                Expr::Count(None)
+            } else {
+                Expr::Count(Some(self.name()?))
+            }
+        } else {
+            return Err(Error::Parse(format!("unknown function {name}")));
+        };
+        self.require(")")?;
+        Ok(expr)
+    }
+}

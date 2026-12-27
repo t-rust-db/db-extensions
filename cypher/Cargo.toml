@@ -1,0 +1,20 @@
+[package]
+name = "cypher"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "Spike: Cypher compiled straight to db-core row VM opcodes."
+
+[dependencies]
+db-core = { git = "https://github.com/t-rust-db/db-core", rev = "f213835dbe47e48164048049dabaf00fb54ceb13", default-features = false, features = ["engine-row"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+arithmetic_side_effects = "deny"
