@@ -1,3 +1,8 @@
 [workspace]
-members = ["cypher"]
+members = ["cypher", "uuid"]
 resolver = "2"
+
+[workspace.dependencies]
+# One db-core for every extension: two copies would mean two function
+# registries. Pinned to db-core#1093 until a release carries it.
+db-core = { git = "https://github.com/t-rust-db/db-core", rev = "e2a554a159f652221d0e7209a8e0270b733a4739", default-features = false }
