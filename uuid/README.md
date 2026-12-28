@@ -18,3 +18,5 @@ uuid::register()?; // once per process, every db-core engine then has them
 
 - Two `uuid7()` values made in the same millisecond are in random order.
 - Random bytes come from `/dev/urandom`; elsewhere the generators fail.
+
+`make check` runs lint and tests.
