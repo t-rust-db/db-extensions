@@ -7,7 +7,7 @@ publish = false
 description = "Spike: Cypher compiled straight to db-core row VM opcodes."
 
 [dependencies]
-db-core = { git = "https://github.com/t-rust-db/db-core", tag = "v0.246.2", default-features = false, features = ["engine-row"] }
+db-core = { git = "https://github.com/t-rust-db/db-core", tag = "v0.246.3", default-features = false, features = ["engine-row"] }
 
 [lints.rust]
 unsafe_code = "forbid"
