@@ -1,0 +1,23 @@
+[package]
+name = "uuid"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+description = "UUID SQL functions for db-core: sqlite3's uuid.c, plus UUIDv7."
+
+[dependencies]
+db-core = { workspace = true }
+
+[dev-dependencies]
+db-core = { workspace = true, features = ["engine-row"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+arithmetic_side_effects = "deny"
