@@ -355,6 +355,80 @@ fn extra_columns_are_properties() {
 }
 
 #[test]
+fn scalar_functions_in_return() {
+    on_both_layouts(&[
+        (
+            "MATCH (a {id: 30})-[e]->(n) RETURN upper(type(e)), length(n.name), \
+             substr(n.name, 2, 2), coalesce(null, n.name) ORDER BY n.id, type(e)",
+            "SELECT upper(e.kind), length(n.name), substr(n.name, 2, 2), n.name \
+             FROM edge e JOIN node n ON n.id = e.dst WHERE e.src = 30 ORDER BY n.id, e.kind;",
+        ),
+        // Nested calls, and a literal on its own.
+        (
+            "MATCH (a {id: 30}) RETURN upper(substr(a.name, 1, abs(-1))), 7",
+            "SELECT upper(substr(name, 1, 1)), 7 FROM node WHERE id = 30;",
+        ),
+    ]);
+}
+
+#[test]
+fn scalar_functions_in_where_order_by_and_groups() {
+    on_both_layouts(&[
+        (
+            "MATCH (a)-[e]->(b) WHERE abs(b.id) = 31 AND e.weight >= length('') RETURN a.id ORDER BY a.id",
+            "SELECT src FROM edge WHERE abs(dst) = 31 AND weight >= 0 ORDER BY 1;",
+        ),
+        (
+            "MATCH (a {id: 30})-->(b) WHERE b.name = lower(b.name) RETURN b.id ORDER BY abs(b.id), b.id",
+            "SELECT n.id FROM edge e JOIN node n ON n.id = e.dst \
+             WHERE e.src = 30 AND n.name = lower(n.name) ORDER BY abs(n.id);",
+        ),
+        (
+            "MATCH (a)-[e]->(b) RETURN upper(type(e)) AS k, count(*) AS n ORDER BY k",
+            "SELECT upper(kind) AS k, count(*) FROM edge GROUP BY 1 ORDER BY 1;",
+        ),
+        (
+            "MATCH (a {id: 30})-->(b) RETURN DISTINCT length(b.name) AS n ORDER BY n",
+            "SELECT DISTINCT length(n.name) FROM edge e JOIN node n ON n.id = e.dst \
+             WHERE e.src = 30 ORDER BY 1;",
+        ),
+    ]);
+}
+
+/// An extension's function, and one whose second call would differ.
+#[test]
+fn registered_functions() {
+    uuid::register().unwrap();
+    let db = Db::new(
+        SCHEMA,
+        "ALTER TABLE node ADD COLUMN uid TEXT;
+         INSERT INTO node VALUES (1, 'host', 'a', '01890a5d-ac96-774b-bcce-b302099a8057');",
+    );
+    let engine = db.open();
+    let got = run(&engine, "MATCH (n) RETURN uuid7_time(n.uid)").unwrap();
+    assert_eq!(got.rows, [[Cell::Int(0x0189_0a5d_ac96)]]);
+
+    let query = "MATCH (n) RETURN uuid7() AS u ORDER BY u";
+    let program = compile(&engine, query).unwrap().program;
+    let calls = program
+        .instructions
+        .iter()
+        .filter(|i| i.opcode == Opcode::Function)
+        .count();
+    assert_eq!(calls, 1, "the sort key is the returned value");
+    assert_eq!(run(&engine, query).unwrap().rows.len(), 1);
+}
+
+/// A column read only inside a call still counts against an index.
+#[test]
+fn a_call_argument_is_read_from_the_row() {
+    on_both_layouts(&[(
+        "MATCH (a {name: 'n30'})-[e]->(b) WHERE abs(e.weight) > 0 RETURN abs(e.weight) ORDER BY b.id, type(e)",
+        "SELECT abs(e.weight) FROM edge e WHERE e.src = 30 AND abs(e.weight) > 0 ORDER BY e.dst, e.kind;",
+    )]);
+}
+
+#[test]
 fn what_a_query_cannot_say_is_an_error() {
     let db = Db::new(SCHEMA, "");
     let engine = db.open();
@@ -366,6 +440,13 @@ fn what_a_query_cannot_say_is_an_error() {
         "MATCH (a)-[a]->(b) RETURN b.id",
         "MATCH (a) RETURN a.name + a.id",
         "MATCH (a) WHERE a.id < b.id RETURN a.id",
+        "MATCH (a) RETURN nothing(a.id)",
+        "MATCH (a) RETURN upper(a.id, a.id)",
+        "MATCH (a) RETURN upper(a.colour)",
+        "MATCH (a) RETURN sum(a.id)",
+        "MATCH (a) RETURN max(a.id)",
+        "MATCH (a) RETURN abs(count(*))",
+        "MATCH (a) RETURN __select(1, 2, 3)",
     ] {
         assert!(
             matches!(compile(&engine, query), Err(Error::Compile(_))),
@@ -379,6 +460,7 @@ fn what_a_query_cannot_say_is_an_error() {
         "MATCH (a) RETURN a.id LIMIT -1",
         "MATCH (a) WHERE NOT ()-->() RETURN a.id",
         "MATCH (a) WHERE NOT (a)-->(:host) RETURN a.id",
+        "MATCH (a) RETURN `upper`(a.name)",
     ] {
         assert!(
             matches!(compile(&engine, query), Err(Error::Parse(_))),

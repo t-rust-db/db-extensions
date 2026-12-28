@@ -73,6 +73,12 @@ pub enum Predicate {
         op: CompareOp,
         value: Operand,
     },
+    /// `left <op> right` where a side is a function call.
+    Test {
+        left: Expr,
+        op: CompareOp,
+        right: Expr,
+    },
     /// `[NOT] (from)-[:kind]->(to)`: each end a bound variable, or `()` for
     /// any node, though not both.
     Path {
@@ -91,8 +97,8 @@ pub enum Operand {
     Property(String, String),
 }
 
-/// Something a query returns or sorts by.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Something a query returns, sorts by or passes to a function.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Expr {
     /// `var.property`.
     Property(String, String),
@@ -104,15 +110,18 @@ pub enum Expr {
     Count(Option<String>),
     /// A bare name: in `ORDER BY`, a `RETURN` alias.
     Name(String),
+    /// `name(args)`: a db-core scalar function.
+    Call(String, Vec<Expr>),
+    Literal(Literal),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     pub expr: Expr,
     pub alias: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OrderKey {
     pub expr: Expr,
     pub descending: bool,
