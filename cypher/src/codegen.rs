@@ -11,7 +11,7 @@ use db_core::value::Collation;
 use db_core::vm::row::{affinity_of, Affinity, Instruction, Opcode, P4};
 
 use crate::ast::{CompareOp, Direction, Literal, Query};
-use crate::schema::{column, Graph};
+use crate::schema::{column, EdgeIndex, Graph};
 use crate::{Compiled, Error};
 
 use bind::{Bound, Filter, PathTest, Source, Step, Value};
@@ -33,6 +33,9 @@ struct Codegen<'a> {
     rels: Vec<Slot>,
     /// Which node slots hold a node at this point of the code.
     bound: Vec<bool>,
+    /// The relationships read from an index entry: its cursor and the `edge`
+    /// column at each key position.
+    covering: Vec<Option<(i32, Vec<Option<usize>>)>>,
     output: Output,
 }
 
@@ -63,6 +66,7 @@ pub fn compile(graph: &Graph, query: &Query) -> Result<Compiled, Error> {
         nodes,
         rels,
         bound: vec![false; bound.nodes.len()],
+        covering: vec![None; bound.rels],
         output,
         b,
     };
@@ -103,7 +107,15 @@ impl Codegen<'_> {
             Source::Node(slot, at) => (self.node(slot)?, &self.graph.node, at),
             Source::Rel(rel, at) => (self.rel(rel)?, &self.graph.edge, at),
         };
-        let at_i32 = i32::try_from(at).map_err(|_| internal())?;
+        let mut cursor = slot.cursor;
+        let mut at_i32 = i32::try_from(at).map_err(|_| internal())?;
+        if let Source::Rel(rel, _) = source {
+            if let Some(Some((index, columns))) = self.covering.get(rel) {
+                let position = columns.iter().position(|c| *c == Some(at));
+                cursor = *index;
+                at_i32 = i32::try_from(position.ok_or_else(internal)?).map_err(|_| internal())?;
+            }
+        }
         // The INTEGER PRIMARY KEY column is the rowid; the record holds NULL.
         if matches!(source, Source::Node(..)) && column(table, "id") == Some(at) {
             self.b.emit(Opcode::Rowid, slot.cursor, into, 0);
@@ -112,7 +124,7 @@ impl Codegen<'_> {
                 .column_types
                 .get(at)
                 .is_some_and(|t| matches!(affinity_of(t), Affinity::Real));
-            self.b.emit(Opcode::Column, slot.cursor, at_i32, into);
+            self.b.emit(Opcode::Column, cursor, at_i32, into);
             if real {
                 self.b.emit(Opcode::RealAffinity, into, 0, 0);
             }
@@ -192,34 +204,103 @@ impl Codegen<'_> {
         Ok(())
     }
 
-    /// The first node: a seek by id, or a scan.
+    /// The first node: a seek by id or a unique property, or a scan.
     fn anchor(&mut self) -> Result<(), Error> {
-        let at = self.query.anchor;
+        let query = self.query;
+        let at = query.anchor;
         let slot = self.node(at)?;
         let next = self.b.label();
         let top = self.b.label();
-        match self.query.anchor_id {
-            Some(id) => {
-                let r = self.literal(&Literal::Int(id));
-                self.b.jump(Opcode::SeekRowid, slot.cursor, next, r);
-            }
-            None => {
-                self.b.jump(Opcode::Rewind, slot.cursor, next, 0);
-                self.b.place(top);
-            }
+        if let Some(id) = query.anchor_id {
+            let r = self.literal(&Literal::Int(id));
+            self.b.jump(Opcode::SeekRowid, slot.cursor, next, r);
+        } else if let Some((root, value)) = &query.anchor_key {
+            // At most one entry matches; the node filters test it again.
+            let index = self.b.cursor();
+            let mut open = Instruction::new(Opcode::OpenRead, index, page(*root)?, 0);
+            open.p5 = 1;
+            self.b.once(open);
+            let wanted = self.literal(value);
+            self.b
+                .jump_p4(Opcode::SeekIndexGE, index, next, wanted, key(1));
+            self.b
+                .jump_p4(Opcode::IdxCompareGT, index, next, wanted, key(1));
+            let rowid = self.b.register();
+            self.b.emit(Opcode::IdxRowid, index, rowid, 0);
+            self.b.jump(Opcode::SeekRowid, slot.cursor, next, rowid);
+        } else {
+            self.b.jump(Opcode::Rewind, slot.cursor, next, 0);
+            self.b.place(top);
         }
         self.b.emit(Opcode::Rowid, slot.cursor, slot.rowid, 0);
         let skip = self.b.label();
         self.node_filters(at, skip)?;
         self.set_bound(at, true);
+        self.comparisons(0, skip)?;
         self.steps(0)?;
         self.set_bound(at, false);
         self.b.place(skip);
-        if self.query.anchor_id.is_none() {
+        if query.anchor_id.is_none() && query.anchor_key.is_none() {
             self.b.jump(Opcode::Next, slot.cursor, top, 0);
         }
         self.b.place(next);
         Ok(())
+    }
+
+    /// How many steps must have run before `source` can be read.
+    fn depth(&self, source: Source) -> usize {
+        let steps = &self.query.steps;
+        let found = match source {
+            Source::Node(slot, _) if slot == self.query.anchor => return 0,
+            Source::Node(slot, _) => steps.iter().position(|s| s.to == slot),
+            Source::Rel(rel, _) => steps.iter().position(|s| s.rel == rel),
+        };
+        found.map_or(steps.len(), |k| k.saturating_add(1))
+    }
+
+    /// Jumps to `fail` unless the comparisons that become testable after
+    /// `depth` steps hold.
+    fn comparisons(&mut self, depth: usize, fail: Label) -> Result<(), Error> {
+        let query = self.query;
+        for comparison in &query.comparisons {
+            if self
+                .depth(comparison.left)
+                .max(self.depth(comparison.right))
+                != depth
+            {
+                continue;
+            }
+            let (left, right) = (self.b.register(), self.b.register());
+            self.read(comparison.left, left)?;
+            self.read(comparison.right, right)?;
+            self.compare(left, comparison.op, right, fail);
+        }
+        Ok(())
+    }
+
+    /// Whether `index` holds every `edge` column the query reads of `rel`.
+    fn covers(&self, index: &EdgeIndex, rel: usize) -> bool {
+        let query = self.query;
+        let has = |at: usize| index.columns.contains(&Some(at));
+        let ok = |source: &Source| match *source {
+            Source::Rel(r, at) if r == rel => has(at),
+            _ => true,
+        };
+        let value = |value: &Value| match value {
+            Value::Column(source) => ok(source),
+            Value::Sum(sum) => query.sums.get(*sum).is_some_and(|t| t.iter().all(ok)),
+            Value::Count => true,
+        };
+        query
+            .rel_filters
+            .get(rel)
+            .is_some_and(|f| f.iter().all(|f| has(f.column)))
+            && query
+                .comparisons
+                .iter()
+                .all(|c| ok(&c.left) && ok(&c.right))
+            && query.outputs.iter().all(value)
+            && query.sort.iter().all(|s| value(&s.value))
     }
 
     fn set_bound(&mut self, slot: usize, value: bool) {
@@ -262,11 +343,36 @@ impl Codegen<'_> {
         let rel = self.rel(step.rel)?;
         let next = self.b.label();
         let far = self.b.register();
-        let edges = self.edges(from.rowid, direction, step.kind.as_deref(), rel, next, far)?;
+        let index = self.index(direction);
+        let covered = self.covers(&index, step.rel);
+        let kind = step.kind.as_deref();
+        // The edge loop reads `kind` itself when the seek does not fix it.
+        let kind_known = kind.is_none()
+            || index.by_kind
+            || column(&self.graph.edge, "kind").is_some_and(|k| index.columns.contains(&Some(k)));
+        let far_name = if direction == Direction::In {
+            "src"
+        } else {
+            "dst"
+        };
+        let covered = covered
+            && kind_known
+            && column(&self.graph.edge, far_name).is_some_and(|c| index.columns.contains(&Some(c)));
+        let edges = self.edges(
+            from.rowid,
+            direction,
+            kind,
+            (!covered).then_some(rel),
+            next,
+            far,
+        )?;
+        if let Some(slot) = self.covering.get_mut(step.rel) {
+            *slot = covered.then(|| (edges.cursor, index.columns.clone()));
+        }
         if skip_loops {
             self.b.jump(Opcode::Eq, far, next, from.rowid);
         }
-        self.b.emit(Opcode::Rowid, rel.cursor, rel.rowid, 0);
+        self.b.emit(Opcode::Copy, edges.rowid, rel.rowid, 0);
         // Cypher matches a relationship at most once in a pattern.
         for earlier in self.query.steps.iter().take(k) {
             let other = self.rel(earlier.rel)?;
@@ -281,12 +387,14 @@ impl Codegen<'_> {
             self.b.jump(Opcode::Eq, far, same, to.rowid);
             self.b.jump(Opcode::Goto, 0, next, 0);
             self.b.place(same);
+            self.comparisons(k.saturating_add(1), next)?;
             self.steps(k.saturating_add(1))?;
         } else {
             self.b.jump(Opcode::SeekRowid, to.cursor, next, far);
             self.b.emit(Opcode::Rowid, to.cursor, to.rowid, 0);
             self.node_filters(step.to, next)?;
             self.set_bound(step.to, true);
+            self.comparisons(k.saturating_add(1), next)?;
             self.steps(k.saturating_add(1))?;
             self.set_bound(step.to, false);
         }
@@ -294,21 +402,31 @@ impl Codegen<'_> {
         Ok(())
     }
 
-    /// Opens a loop over the relationships at node `from`: the cursor of
-    /// `rel` on each, and the other end's id in `far`. The caller emits the
-    /// body and then [`Self::close`].
+    /// The index a relationship loop in `direction` walks.
+    fn index(&self, direction: Direction) -> EdgeIndex {
+        match direction {
+            Direction::In => self.graph.incoming.clone(),
+            _ => self.graph.outgoing.clone(),
+        }
+    }
+
+    /// Opens a loop over the relationships at node `from`, leaving the other
+    /// end's id in `far`. With `rel`, its cursor is positioned on each row of
+    /// `edge`; without, everything comes from the index entry. The caller
+    /// emits the body and then [`Self::close`].
     fn edges(
         &mut self,
         from: i32,
         direction: Direction,
         kind: Option<&str>,
-        rel: Slot,
+        rel: Option<Slot>,
         next: Label,
         far: i32,
     ) -> Result<Edges, Error> {
-        let (index, far_name) = match direction {
-            Direction::In => (self.graph.incoming, "src"),
-            _ => (self.graph.outgoing, "dst"),
+        let index = self.index(direction);
+        let far_name = match direction {
+            Direction::In => "src",
+            _ => "dst",
         };
         let cursor = self.b.cursor();
         let mut open = Instruction::new(Opcode::OpenRead, cursor, page(index.root)?, 0);
@@ -334,7 +452,21 @@ impl Codegen<'_> {
             .jump_p4(Opcode::IdxCompareGT, cursor, end, first, key(len));
         let rowid = self.b.register();
         self.b.emit(Opcode::IdxRowid, cursor, rowid, 0);
-        self.b.jump(Opcode::SeekRowid, rel.cursor, next, rowid);
+        // Reads an `edge` column from the row, or else from the index entry.
+        let at = |wanted: usize| -> Result<(i32, i32), Error> {
+            let (source, position) = match rel {
+                Some(rel) => (rel.cursor, Some(wanted)),
+                None => (
+                    cursor,
+                    index.columns.iter().position(|c| *c == Some(wanted)),
+                ),
+            };
+            let position = position.and_then(|p| i32::try_from(p).ok());
+            Ok((source, position.ok_or_else(internal)?))
+        };
+        if let Some(rel) = rel {
+            self.b.jump(Opcode::SeekRowid, rel.cursor, next, rowid);
+        }
         if let (Some(kind), None) = (kind, seek_kind) {
             let filter = Filter {
                 column: kind_column,
@@ -342,17 +474,22 @@ impl Codegen<'_> {
                 value: Literal::Text(kind.to_string()),
             };
             let value = self.b.register();
-            let column = i32::try_from(filter.column).map_err(|_| internal())?;
-            self.b.emit(Opcode::Column, rel.cursor, column, value);
+            let (source, position) = at(filter.column)?;
+            self.b.emit(Opcode::Column, source, position, value);
             let wanted = self.literal(&filter.value);
             let pass = self.b.label();
             self.b.jump(Opcode::Eq, value, pass, wanted);
             self.b.jump(Opcode::Goto, 0, next, 0);
             self.b.place(pass);
         }
-        let far_column = i32::try_from(far_column).map_err(|_| internal())?;
-        self.b.emit(Opcode::Column, rel.cursor, far_column, far);
-        Ok(Edges { cursor, top, end })
+        let (source, position) = at(far_column)?;
+        self.b.emit(Opcode::Column, source, position, far);
+        Ok(Edges {
+            cursor,
+            rowid,
+            top,
+            end,
+        })
     }
 
     fn close(&mut self, edges: Edges, next: Label) {
@@ -365,12 +502,6 @@ impl Codegen<'_> {
     fn matched(&mut self) -> Result<(), Error> {
         let skip = self.b.label();
         let query = self.query;
-        for comparison in &query.comparisons {
-            let (left, right) = (self.b.register(), self.b.register());
-            self.read(comparison.left, left)?;
-            self.read(comparison.right, right)?;
-            self.compare(left, comparison.op, right, skip);
-        }
         for path in &query.paths {
             self.path_test(path, skip)?;
         }
@@ -389,13 +520,28 @@ impl Codegen<'_> {
             Direction::In => &[Direction::In],
         };
         for &direction in directions {
-            let rel = Slot {
-                cursor: self.b.cursor(),
-                rowid: 0,
+            let index = self.index(direction);
+            let needs = |name| {
+                column(&self.graph.edge, name).is_some_and(|c| index.columns.contains(&Some(c)))
             };
-            let root = page(self.graph.edge.root_page)?;
-            self.b
-                .once(Instruction::new(Opcode::OpenRead, rel.cursor, root, 0));
+            let covered = (path.kind.is_none() || index.by_kind || needs("kind"))
+                && needs(if direction == Direction::In {
+                    "src"
+                } else {
+                    "dst"
+                });
+            let rel = if covered {
+                None
+            } else {
+                let rel = Slot {
+                    cursor: self.b.cursor(),
+                    rowid: 0,
+                };
+                let root = page(self.graph.edge.root_page)?;
+                self.b
+                    .once(Instruction::new(Opcode::OpenRead, rel.cursor, root, 0));
+                Some(rel)
+            };
             let next = self.b.label();
             let far = self.b.register();
             let edges = self.edges(from.rowid, direction, path.kind.as_deref(), rel, next, far)?;
@@ -422,6 +568,8 @@ impl Codegen<'_> {
 /// An open relationship loop.
 struct Edges {
     cursor: i32,
+    /// Holds the `edge` rowid of the current entry.
+    rowid: i32,
     top: Label,
     end: Label,
 }

@@ -26,11 +26,23 @@ CREATE INDEX edge_in ON edge(dst, kind, src);
 ";
 
 /// An index of `edge` that starts with one end of the relationship.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct EdgeIndex {
     pub root: u32,
     /// Whether the second key column is `kind`, so a type narrows the seek.
     pub by_kind: bool,
+    /// The `edge` column at each key position; `None` for one that is not a
+    /// column. An entry holds these values, so reading them needs no seek
+    /// into `edge`.
+    pub columns: Vec<Option<usize>>,
+}
+
+/// A unique index of `node` on one column: a literal property starts a match
+/// there instead of scanning `node`.
+#[derive(Debug, Clone, Copy)]
+pub struct NodeIndex {
+    pub column: usize,
+    pub root: u32,
 }
 
 /// The two graph tables of one database.
@@ -42,6 +54,8 @@ pub struct Graph {
     pub outgoing: EdgeIndex,
     /// Edges by `dst`: following arrows backward.
     pub incoming: EdgeIndex,
+    /// Unique single-column indexes of `node`.
+    pub lookups: Vec<NodeIndex>,
 }
 
 /// The position of `name` among `table`'s columns.
@@ -94,10 +108,28 @@ impl Graph {
             Ok::<_, Error>(EdgeIndex {
                 root: found.root_page,
                 by_kind: usable(&found.columns, 1, "kind"),
+                columns: found
+                    .columns
+                    .iter()
+                    .map(|c| column(&edge, &c.name))
+                    .collect(),
             })
         };
         let (outgoing, incoming) = (index("src")?, index("dst")?);
+        let lookups = node
+            .indexes
+            .iter()
+            .filter(|i| i.unique)
+            .filter_map(|i| match i.columns.as_slice() {
+                [only] if !only.desc && only.collation == Collation::Binary => Some(NodeIndex {
+                    column: column(&node, &only.name)?,
+                    root: i.root_page,
+                }),
+                _ => None,
+            })
+            .collect();
         Ok(Graph {
+            lookups,
             node,
             edge,
             outgoing,
