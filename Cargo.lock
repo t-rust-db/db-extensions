@@ -11,8 +11,8 @@ dependencies = [
 
 [[package]]
 name = "db-core"
-version = "0.246.3"
-source = "git+https://github.com/t-rust-db/db-core?rev=e2a554a159f652221d0e7209a8e0270b733a4739#e2a554a159f652221d0e7209a8e0270b733a4739"
+version = "0.247.0"
+source = "git+https://github.com/t-rust-db/db-core?tag=v0.247.0#223583131e44e143d1952a7195007d7cd99e8a4c"
 
 [[package]]
 name = "uuid"
