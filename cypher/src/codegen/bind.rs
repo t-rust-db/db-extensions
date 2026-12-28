@@ -64,7 +64,36 @@ pub enum Value {
     Column(Source),
     /// An index into [`Bound::sums`].
     Sum(usize),
+    /// An index into [`Bound::calls`].
+    Call(usize),
     Count,
+}
+
+/// A function call, or one of its arguments.
+#[derive(Debug)]
+pub enum Term {
+    Column(Source),
+    Literal(Literal),
+    Call(String, Vec<Term>),
+}
+
+impl Term {
+    /// Whether `ok` holds for every column the term reads.
+    pub fn all(&self, ok: &dyn Fn(Source) -> bool) -> bool {
+        match self {
+            Term::Column(source) => ok(*source),
+            Term::Literal(_) => true,
+            Term::Call(_, args) => args.iter().all(|a| a.all(ok)),
+        }
+    }
+}
+
+/// A `WHERE` comparison with a function call on a side.
+#[derive(Debug)]
+pub struct Test {
+    pub left: Term,
+    pub op: CompareOp,
+    pub right: Term,
 }
 
 #[derive(Debug)]
@@ -87,9 +116,12 @@ pub struct Bound {
     pub steps: Vec<Step>,
     pub rel_filters: Vec<Vec<Filter>>,
     pub comparisons: Vec<Comparison>,
+    pub tests: Vec<Test>,
     pub paths: Vec<PathTest>,
     /// The terms of each `+` expression.
     pub sums: Vec<Vec<Source>>,
+    /// The returned or sorted calls and literals.
+    pub calls: Vec<Term>,
     pub outputs: Vec<Value>,
     pub columns: Vec<String>,
     pub sort: Vec<Sort>,
@@ -148,10 +180,65 @@ fn number(graph: &Graph, names: &Names, expr: &Expr) -> Result<Source, Error> {
     }
 }
 
+fn type_of(graph: &Graph, names: &Names, var: &str) -> Result<Source, Error> {
+    match names.rels.get(var) {
+        Some(&rel) => Ok(Source::Rel(rel, edge_column(graph, "kind")?)),
+        None => Err(Error::Compile(format!("type({var}) needs a relationship"))),
+    }
+}
+
+/// Refuses a call db-core would not run, as sqlite3 does at prepare time.
+fn check_call(name: &str, arity: usize) -> Result<(), Error> {
+    let lower = name.to_ascii_lowercase();
+    // One-argument `min` and `max` are aggregates, not the scalar ones.
+    if matches!(lower.as_str(), "sum" | "avg")
+        || (matches!(lower.as_str(), "min" | "max") && arity == 1)
+    {
+        return Err(Error::Compile(format!(
+            "the aggregate {lower}() is not supported"
+        )));
+    }
+    // `__` names are db-core's own.
+    if lower.starts_with("__") {
+        return Err(Error::Compile(format!("no such function: {name}")));
+    }
+    db_core::functions::prepare_error(name, arity).map_or(Ok(()), |m| Err(Error::Compile(m)))
+}
+
+/// A call or one of its arguments.
+fn term(graph: &Graph, names: &Names, expr: &Expr) -> Result<Term, Error> {
+    Ok(match expr {
+        Expr::Property(var, property) => Term::Column(source(graph, names, var, property)?),
+        Expr::Type(var) => Term::Column(type_of(graph, names, var)?),
+        Expr::Literal(value) => Term::Literal(value.clone()),
+        Expr::Call(name, args) => {
+            check_call(name, args.len())?;
+            let args = args
+                .iter()
+                .map(|a| term(graph, names, a))
+                .collect::<Result<_, _>>()?;
+            Term::Call(name.to_ascii_lowercase(), args)
+        }
+        Expr::Count(_) | Expr::Sum(_) | Expr::Name(_) => {
+            return Err(Error::Compile(format!(
+                "a function does not take {}",
+                title(expr)
+            )))
+        }
+    })
+}
+
+/// The terms of the `+` expressions, and the calls.
+#[derive(Default)]
+struct Computed {
+    sums: Vec<Vec<Source>>,
+    calls: Vec<Term>,
+}
+
 fn value(
     graph: &Graph,
     names: &Names,
-    sums: &mut Vec<Vec<Source>>,
+    computed: &mut Computed,
     expr: &Expr,
 ) -> Result<Value, Error> {
     Ok(match expr {
@@ -160,14 +247,15 @@ fn value(
                 .iter()
                 .map(|t| number(graph, names, t))
                 .collect::<Result<_, _>>()?;
-            sums.push(terms);
-            Value::Sum(sums.len().saturating_sub(1))
+            computed.sums.push(terms);
+            Value::Sum(computed.sums.len().saturating_sub(1))
         }
         Expr::Property(var, property) => Value::Column(source(graph, names, var, property)?),
-        Expr::Type(var) => match names.rels.get(var) {
-            Some(&rel) => Value::Column(Source::Rel(rel, edge_column(graph, "kind")?)),
-            None => return Err(Error::Compile(format!("type({var}) needs a relationship"))),
-        },
+        Expr::Type(var) => Value::Column(type_of(graph, names, var)?),
+        Expr::Call(..) | Expr::Literal(_) => {
+            computed.calls.push(term(graph, names, expr)?);
+            Value::Call(computed.calls.len().saturating_sub(1))
+        }
         Expr::Count(var) => {
             if let Some(var) = var {
                 if !names.nodes.contains_key(var) && !names.rels.contains_key(var) {
@@ -191,6 +279,14 @@ fn title(expr: &Expr) -> String {
         Expr::Count(var) => format!("count({})", var.as_deref().unwrap_or("*")),
         Expr::Name(name) => name.clone(),
         Expr::Sum(terms) => terms.iter().map(title).collect::<Vec<_>>().join(" + "),
+        Expr::Call(name, args) => {
+            let args = args.iter().map(title).collect::<Vec<_>>().join(", ");
+            format!("{name}({args})")
+        }
+        Expr::Literal(Literal::Int(i)) => i.to_string(),
+        Expr::Literal(Literal::Real(x)) => x.to_string(),
+        Expr::Literal(Literal::Text(t)) => format!("'{t}'"),
+        Expr::Literal(Literal::Null) => "null".to_string(),
     }
 }
 
@@ -273,6 +369,7 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
     let mut rel_filters = vec![Vec::new(); rels.len()];
     let mut comparisons = Vec::new();
     let mut paths = Vec::new();
+    let mut tests = Vec::new();
     for predicate in &query.predicates {
         match predicate {
             Predicate::Compare {
@@ -303,6 +400,11 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
                     });
                 }
             }
+            Predicate::Test { left, op, right } => tests.push(Test {
+                left: term(graph, &names, left)?,
+                op: *op,
+                right: term(graph, &names, right)?,
+            }),
             Predicate::Path {
                 negated,
                 from,
@@ -381,11 +483,11 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
         .chain((0..position).rev().filter_map(|i| step(i, false)))
         .collect();
 
-    let mut sums = Vec::new();
+    let mut computed = Computed::default();
     let mut outputs = Vec::new();
     let mut columns = Vec::new();
     for item in &query.items {
-        outputs.push(value(graph, &names, &mut sums, &item.expr)?);
+        outputs.push(value(graph, &names, &mut computed, &item.expr)?);
         columns.push(item.alias.clone().unwrap_or_else(|| title(&item.expr)));
     }
     let restricted = query.distinct || outputs.contains(&Value::Count);
@@ -404,7 +506,7 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
                     title(&key.expr)
                 )))
             }
-            None => value(graph, &names, &mut sums, &key.expr)?,
+            None => value(graph, &names, &mut computed, &key.expr)?,
         };
         sort.push(Sort {
             value,
@@ -423,8 +525,10 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
         steps,
         rel_filters,
         comparisons,
+        tests,
         paths,
-        sums,
+        sums: computed.sums,
+        calls: computed.calls,
         outputs,
         columns,
         sort,

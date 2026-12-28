@@ -34,10 +34,18 @@ starts with `dst`; a second column `kind` narrows the seek by type.
 ```text
 MATCH (var:label {key: literal, ...}) -[var:kind]-> (...) ...
 [WHERE var.key <op> literal|var.key AND [NOT] (a)-[:kind]->(b|) ...]
-RETURN [DISTINCT] var.key [+ var.key ...] | type(var) | count(var) | count(*) [AS alias], ...
+RETURN [DISTINCT] var.key [+ var.key ...] | type(var) | count(var) | count(*) | call [AS alias], ...
 [ORDER BY expr|alias [ASC|DESC], ...]
 [LIMIT n]
 ```
+
+A `call` is `name(arg, ...)`, an argument being `var.key`, `type(var)`, a
+literal or another call. It may also be either side of a `WHERE` comparison.
+The functions are db-core's scalar ones, so they have SQLite's names and
+behaviour (`upper`, not `toUpper`; `substr` counts from 1), plus any an
+extension registers, such as `uuid7()`. A JSON result passed to another JSON
+function is taken as text. Aggregates other than `count` are
+[#17](https://github.com/t-rust-db/db-extensions/issues/17).
 
 Arrows point either way or neither. A pattern matches a relationship at most
 once, as in Cypher. `ORDER BY` puts null last ascending, as Cypher does
@@ -48,8 +56,8 @@ once, as in Cypher. `ORDER BY` puts null last ascending, as Cypher does
 - Writes (`CREATE`, `SET`, `DELETE`): `run_program` is read-only. Write with
   SQL.
 - Variable-length paths, `shortestPath`, `OPTIONAL MATCH`, `WITH`, several
-  patterns in one `MATCH`, `OR`, parameters, functions beyond `type` and
-  `count`, returning a whole node.
+  patterns in one `MATCH`, `OR`, parameters, aggregates beyond `count`,
+  calls inside `+`, returning a whole node.
 - More than one label per node, or an attached database.
 
 ## What the spike shows, and what it does not

@@ -14,7 +14,7 @@ use crate::ast::{CompareOp, Direction, Literal, Query};
 use crate::schema::{column, EdgeIndex, Graph};
 use crate::{Compiled, Error};
 
-use bind::{Bound, Filter, PathTest, Source, Step, Value};
+use bind::{Bound, Filter, PathTest, Source, Step, Term, Value};
 use builder::{key, Builder, Label};
 use output::Output;
 
@@ -134,13 +134,37 @@ impl Codegen<'_> {
 
     fn literal(&mut self, value: &Literal) -> i32 {
         let r = self.b.register();
+        self.literal_into(value, r);
+        r
+    }
+
+    fn literal_into(&mut self, value: &Literal, r: i32) {
         match value {
             Literal::Int(i) => self.b.emit_p4(Opcode::Int64, 0, r, 0, P4::Int(*i)),
             Literal::Real(x) => self.b.emit_p4(Opcode::Real, 0, r, 0, P4::Real(*x)),
             Literal::Text(t) => self.b.emit_p4(Opcode::String8, 0, r, 0, P4::Str(t.clone())),
             Literal::Null => self.b.emit(Opcode::Null, 0, r, 0),
         }
-        r
+    }
+
+    /// Puts a call, or an argument of one, into `into`.
+    fn term(&mut self, term: &Term, into: i32) -> Result<(), Error> {
+        match term {
+            Term::Column(source) => self.read(*source, into)?,
+            Term::Literal(value) => self.literal_into(value, into),
+            Term::Call(name, args) => {
+                // The arguments sit in consecutive registers.
+                let first = self.b.registers(args.len().max(1));
+                let mut r = first;
+                for arg in args {
+                    self.term(arg, r)?;
+                    r = r.saturating_add(1);
+                }
+                let call = P4::Str(format!("{name}({})", args.len()));
+                self.b.emit_p4(Opcode::Function, 0, first, into, call);
+            }
+        }
+        Ok(())
     }
 
     /// Jumps to `fail` unless every filter holds. A NULL holds nothing.
@@ -199,6 +223,7 @@ impl Codegen<'_> {
                     self.b.emit(Opcode::Add, into, r, into);
                 }
             }
+            Value::Call(call) => self.term(query.calls.get(call).ok_or_else(internal)?, into)?,
             Value::Count => {}
         }
         Ok(())
@@ -258,6 +283,15 @@ impl Codegen<'_> {
         found.map_or(steps.len(), |k| k.saturating_add(1))
     }
 
+    /// How many steps must have run before `term` can be computed.
+    fn term_depth(&self, term: &Term) -> usize {
+        match term {
+            Term::Column(source) => self.depth(*source),
+            Term::Literal(_) => 0,
+            Term::Call(_, args) => args.iter().map(|a| self.term_depth(a)).max().unwrap_or(0),
+        }
+    }
+
     /// Jumps to `fail` unless the comparisons that become testable after
     /// `depth` steps hold.
     fn comparisons(&mut self, depth: usize, fail: Label) -> Result<(), Error> {
@@ -275,6 +309,19 @@ impl Codegen<'_> {
             self.read(comparison.right, right)?;
             self.compare(left, comparison.op, right, fail);
         }
+        for test in &query.tests {
+            if self
+                .term_depth(&test.left)
+                .max(self.term_depth(&test.right))
+                != depth
+            {
+                continue;
+            }
+            let (left, right) = (self.b.register(), self.b.register());
+            self.term(&test.left, left)?;
+            self.term(&test.right, right)?;
+            self.compare(left, test.op, right, fail);
+        }
         Ok(())
     }
 
@@ -289,8 +336,13 @@ impl Codegen<'_> {
         let value = |value: &Value| match value {
             Value::Column(source) => ok(source),
             Value::Sum(sum) => query.sums.get(*sum).is_some_and(|t| t.iter().all(ok)),
+            Value::Call(call) => query
+                .calls
+                .get(*call)
+                .is_some_and(|t| t.all(&|source| ok(&source))),
             Value::Count => true,
         };
+        let term = |term: &Term| term.all(&|source| ok(&source));
         query
             .rel_filters
             .get(rel)
@@ -299,6 +351,7 @@ impl Codegen<'_> {
                 .comparisons
                 .iter()
                 .all(|c| ok(&c.left) && ok(&c.right))
+            && query.tests.iter().all(|t| term(&t.left) && term(&t.right))
             && query.outputs.iter().all(value)
             && query.sort.iter().all(|s| value(&s.value))
     }

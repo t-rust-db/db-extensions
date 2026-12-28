@@ -131,11 +131,18 @@ impl Codegen<'_> {
             self.b.emit(Opcode::Add, out.count, out.one, out.count);
         } else {
             self.columns_of(&query.outputs, out.row)?;
-            // Sort keys that are not returned are read from the path.
+            // A returned sort key is copied, so that `random()` or `uuid7()`
+            // sorts by what is returned; the others are read from the path.
             let sort = self.b.registers(query.sort.len());
             let mut r = sort;
             for key in &query.sort {
-                self.compute(key.value, r)?;
+                match query.outputs.iter().position(|v| *v == key.value) {
+                    Some(item) => {
+                        let item = out.row.saturating_add(int(item)?);
+                        self.b.emit(Opcode::Copy, item, r, 0);
+                    }
+                    None => self.compute(key.value, r)?,
+                }
                 r = r.saturating_add(1);
             }
             self.deliver(sort)?;

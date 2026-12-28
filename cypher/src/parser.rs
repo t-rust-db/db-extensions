@@ -286,10 +286,42 @@ impl Parser {
         if negated {
             return Err(Error::Parse("NOT applies to a pattern only".into()));
         }
+        if self.at_call() {
+            let left = self.term()?;
+            let op = self.compare_op()?;
+            let right = self.term()?;
+            return Ok(Predicate::Test { left, op, right });
+        }
         let var = self.name()?;
         self.require(".")?;
         let property = self.name()?;
-        let op = match self.advance() {
+        let op = self.compare_op()?;
+        if self.at_call() {
+            return Ok(Predicate::Test {
+                left: Expr::Property(var, property),
+                op,
+                right: self.term()?,
+            });
+        }
+        Ok(Predicate::Compare {
+            var,
+            property,
+            op,
+            value: self.operand()?,
+        })
+    }
+
+    /// Whether a function call starts here.
+    fn at_call(&self) -> bool {
+        matches!(self.peek(), Some(Token::Word { .. }))
+            && matches!(
+                self.tokens.get(self.at.saturating_add(1)),
+                Some(Token::Punct("("))
+            )
+    }
+
+    fn compare_op(&mut self) -> Result<CompareOp, Error> {
+        Ok(match self.advance() {
             Some(Token::Punct("=")) => CompareOp::Eq,
             Some(Token::Punct("<>")) => CompareOp::Ne,
             Some(Token::Punct("<")) => CompareOp::Lt,
@@ -297,12 +329,6 @@ impl Parser {
             Some(Token::Punct(">")) => CompareOp::Gt,
             Some(Token::Punct(">=")) => CompareOp::Ge,
             _ => return Err(Error::Parse("expected a comparison".into())),
-        };
-        Ok(Predicate::Compare {
-            var,
-            property,
-            op,
-            value: self.operand()?,
         })
     }
 
@@ -332,6 +358,18 @@ impl Parser {
     }
 
     fn term(&mut self) -> Result<Expr, Error> {
+        let literal = match self.peek() {
+            Some(Token::Int(_) | Token::Real(_) | Token::Text(_) | Token::Punct("-")) => true,
+            Some(Token::Word {
+                text,
+                quoted: false,
+            }) => text.eq_ignore_ascii_case("null"),
+            _ => false,
+        };
+        if literal {
+            return Ok(Expr::Literal(self.literal()?));
+        }
+        let quoted = matches!(self.peek(), Some(Token::Word { quoted: true, .. }));
         let name = self.name()?;
         if self.eat(".") {
             return Ok(Expr::Property(name, self.name()?));
@@ -347,8 +385,21 @@ impl Parser {
             } else {
                 Expr::Count(Some(self.name()?))
             }
+        } else if quoted {
+            return Err(Error::Parse(format!(
+                "a function name is not quoted: {name}"
+            )));
         } else {
-            return Err(Error::Parse(format!("unknown function {name}")));
+            let mut args = Vec::new();
+            if !self.is(")") {
+                loop {
+                    args.push(self.term()?);
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+            }
+            Expr::Call(name, args)
         };
         self.require(")")?;
         Ok(expr)
