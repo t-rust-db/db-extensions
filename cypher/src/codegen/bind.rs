@@ -81,6 +81,9 @@ pub struct Bound {
     pub anchor: usize,
     /// The anchor's id, when the query gives it: a seek, not a scan.
     pub anchor_id: Option<i64>,
+    /// The anchor's literal property that has a unique index, and the index's
+    /// root: a seek, not a scan.
+    pub anchor_key: Option<(u32, Literal)>,
     pub steps: Vec<Step>,
     pub rel_filters: Vec<Vec<Filter>>,
     pub comparisons: Vec<Comparison>,
@@ -339,9 +342,18 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
             })
         })
     };
+    let keyed = |slot: usize| {
+        nodes.get(slot).and_then(|filters: &Vec<Filter>| {
+            filters.iter().find_map(|f| {
+                let index = graph.lookups.iter().find(|i| i.column == f.column)?;
+                (f.op == CompareOp::Eq).then(|| (index.root, f.value.clone()))
+            })
+        })
+    };
     let position = slots
         .iter()
         .position(|&s| known(s).is_some())
+        .or_else(|| slots.iter().position(|&s| keyed(s).is_some()))
         .or_else(|| {
             slots
                 .iter()
@@ -401,11 +413,13 @@ pub fn bind(graph: &Graph, query: &Query) -> Result<Bound, Error> {
     }
 
     let anchor_id = known(anchor);
+    let anchor_key = keyed(anchor).filter(|_| anchor_id.is_none());
     Ok(Bound {
         rels: rels.len(),
         nodes,
         anchor,
         anchor_id,
+        anchor_key,
         steps,
         rel_filters,
         comparisons,

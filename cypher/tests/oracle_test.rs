@@ -399,3 +399,50 @@ fn an_anchored_query_does_not_scan() {
         .iter()
         .all(|i| i.opcode != Opcode::Rewind));
 }
+
+#[test]
+fn a_match_by_name() {
+    on_both_layouts(&[
+        (
+            "MATCH (a {name: 'n30'})-[e]->(n) RETURN type(e), n.name ORDER BY type(e), n.name",
+            "SELECT e.kind, n.name FROM edge e JOIN node n ON n.id = e.dst
+             WHERE e.src = (SELECT id FROM node WHERE name = 'n30') ORDER BY 1, 2;",
+        ),
+        // The name anchors the far end of the pattern too.
+        (
+            "MATCH (n)-->(a:host {name: 'n30'}) RETURN n.id ORDER BY n.id",
+            "SELECT src FROM edge WHERE dst = 30 AND 30 % 3 = 0 ORDER BY 1;",
+        ),
+        (
+            "MATCH (a {name: 'nobody'})-->(n) RETURN n.id",
+            "SELECT 1 WHERE 0;",
+        ),
+        (
+            "MATCH (a {name: 30})-->(n) RETURN n.id",
+            "SELECT 1 WHERE 0;",
+        ),
+    ]);
+}
+
+/// A unique name is looked up, and a relationship whose index entry holds all
+/// that is read of it is not fetched from `edge`.
+#[test]
+fn an_index_is_enough() {
+    let db = Db::new(SCHEMA, "");
+    let count = |query: &str, opcode| {
+        compile(&db.open(), query)
+            .unwrap()
+            .program
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == opcode)
+            .count()
+    };
+    let by_name = "MATCH (a {name: 'n1'})-[e]->(b) RETURN type(e), b.name";
+    assert_eq!(count(by_name, Opcode::Rewind), 0);
+    // One node by its index, one by the far end; no edge row.
+    assert_eq!(count(by_name, Opcode::SeekRowid), 2);
+    // `weight` is in no index.
+    let weighed = "MATCH (a {name: 'n1'})-[e]->(b) RETURN e.weight";
+    assert_eq!(count(weighed, Opcode::SeekRowid), 3);
+}
