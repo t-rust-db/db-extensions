@@ -5,4 +5,4 @@ resolver = "2"
 [workspace.dependencies]
 # One db-core for every extension: two copies would mean two function
 # registries. Always a tagged release.
-db-core = { git = "https://github.com/t-rust-db/db-core", tag = "v0.247.0", default-features = false }
+db-core = { git = "https://github.com/t-rust-db/db-core", tag = "v0.249.1", default-features = false }

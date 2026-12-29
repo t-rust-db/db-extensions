@@ -188,6 +188,22 @@ fn q7_triangles() {
 }
 
 #[test]
+fn an_edge_to_a_missing_node_matches_nothing() {
+    let db = Db::new(
+        SCHEMA,
+        "INSERT INTO node VALUES (2, 'a', 'x');
+         INSERT INTO edge(src, dst, kind) VALUES (2, 99, 'k'), (1, 2, 'k');",
+    );
+    for cypher in [
+        "MATCH (a)-->(b) RETURN a.id, b.id",
+        "MATCH (a)-->(b) WHERE a.id < b.id RETURN a.id, b.id",
+        "MATCH (a)<--(b) WHERE a.id > b.id RETURN a.id, b.id",
+    ] {
+        assert_twins(&db, cypher, "SELECT 1 WHERE 0;");
+    }
+}
+
+#[test]
 fn q8_common_neighbours() {
     on_both_layouts(&[(
         "MATCH (a)-->(t)<--(b) WHERE a.id < b.id
