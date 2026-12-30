@@ -203,6 +203,96 @@ fn an_edge_to_a_missing_node_matches_nothing() {
     }
 }
 
+/// A node of which only the id is read is looked up late, or read from `edge`
+/// alone: it must still have to exist, wherever it sits in the path.
+#[test]
+fn a_missing_node_matches_nowhere_in_a_path() {
+    let db = Db::new(
+        SCHEMA,
+        "INSERT INTO node VALUES (1, 'u', 'a'), (2, 'u', 'b'), (3, 'u', 'c'), (4, 'u', 'd');
+         INSERT INTO edge(src, dst, kind) VALUES (1, 2, 'k'), (2, 3, 'k'), (3, 1, 'k'),
+             (4, 3, 'k'), (1, 99, 'k'), (99, 2, 'k'), (99, 1, 'k'), (2, 99, 'k'), (98, 2, 'k');",
+    );
+    let real = "FROM edge a JOIN node x ON x.id = a.src JOIN node y ON y.id = a.dst";
+    assert_twins(
+        &db,
+        "MATCH (a)-->(b) RETURN a.id, b.id ORDER BY a.id, b.id",
+        &format!("SELECT a.src, a.dst {real} ORDER BY 1, 2;"),
+    );
+    assert_twins(
+        &db,
+        "MATCH (a)<-[:k]-(b) RETURN count(*)",
+        &format!("SELECT count(*) {real};"),
+    );
+    assert_twins(
+        &db,
+        "MATCH (a)-->(b)-->(c)-->(a) RETURN a.id, b.id, c.id ORDER BY a.id, b.id, c.id",
+        "SELECT a.src, b.src, c.src FROM edge a JOIN edge b ON b.src = a.dst
+         JOIN edge c ON c.src = b.dst AND c.dst = a.src
+         WHERE a.src < 90 AND b.src < 90 AND c.src < 90 ORDER BY 1, 2, 3;",
+    );
+}
+
+/// An aggregate counts every relationship of a node with many.
+#[test]
+fn a_count_over_many_relationships() {
+    let db = Db::new(
+        SCHEMA,
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO node SELECT i, 'u', 'n' || i FROM n;
+         INSERT INTO edge(src, dst, kind) SELECT 1, id, 'k' FROM node;
+         INSERT INTO edge(src, dst, kind) VALUES (1, 999, 'k');",
+    );
+    assert_twins(
+        &db,
+        "MATCH (a)-->(b) RETURN a.id, count(*)",
+        "SELECT 1, 500;",
+    );
+}
+
+/// Where `edge` does not declare its ends as integers, a value that only looks
+/// like a node id is not one, and every node is looked up as it is reached.
+#[test]
+fn untyped_ends_are_looked_up() {
+    let db = Db::new(
+        "CREATE TABLE node(id INTEGER PRIMARY KEY, label TEXT NOT NULL);
+         CREATE TABLE edge(src, dst, kind TEXT NOT NULL);
+         CREATE INDEX edge_out ON edge(src, dst);
+         CREATE INDEX edge_in ON edge(dst, src);",
+        "INSERT INTO node VALUES (1, 'u'), (2, 'u');
+         INSERT INTO edge VALUES (1, 2, 'k'), ('1', 2, 'k'), (NULL, 2, 'k');",
+    );
+    assert_twins(&db, "MATCH (a)-->(b) RETURN a.id, b.id", "SELECT 1, 2;");
+}
+
+/// One walk of the edge index finds the anchors, and a node of which only the
+/// id is read is looked up once, after the comparisons.
+#[test]
+fn an_id_only_node_costs_no_early_lookup() {
+    let db = Db::new(SCHEMA, "");
+    let program = compile(
+        &db.open(),
+        "MATCH (a)-->(t)<--(b) WHERE a.id < b.id RETURN a.id, b.id, t.id",
+    )
+    .unwrap()
+    .program;
+    let at = |opcode| {
+        program
+            .instructions
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.opcode == opcode)
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>()
+    };
+    let lookups = at(Opcode::SeekRowid);
+    assert_eq!(at(Opcode::Rewind).len(), 1);
+    assert_eq!(lookups.len(), 3);
+    assert!(at(Opcode::Lt)
+        .iter()
+        .all(|lt| lookups.first().is_some_and(|first| lt < first)));
+}
+
 #[test]
 fn q8_common_neighbours() {
     on_both_layouts(&[(

@@ -37,6 +37,11 @@ struct Codegen<'a> {
     /// column at each key position.
     covering: Vec<Option<(i32, Vec<Option<usize>>)>>,
     output: Output,
+    /// Whether the anchor is read from the first hop's index entries, not
+    /// found in `node`.
+    anchor_from_edges: bool,
+    /// Whether that walk has been opened.
+    walked: bool,
 }
 
 pub fn compile(graph: &Graph, query: &Query) -> Result<Compiled, Error> {
@@ -69,6 +74,8 @@ pub fn compile(graph: &Graph, query: &Query) -> Result<Compiled, Error> {
         covering: vec![None; bound.rels],
         output,
         b,
+        anchor_from_edges: false,
+        walked: false,
     };
     if query.limit == Some(0) {
         codegen.b.jump(Opcode::Goto, 0, end, 0);
@@ -118,7 +125,7 @@ impl Codegen<'_> {
         }
         // The INTEGER PRIMARY KEY column is the rowid; the record holds NULL.
         if matches!(source, Source::Node(..)) && column(table, "id") == Some(at) {
-            self.b.emit(Opcode::Rowid, slot.cursor, into, 0);
+            self.b.emit(Opcode::Copy, slot.rowid, into, 0);
         } else {
             let real = table
                 .column_types
@@ -236,6 +243,14 @@ impl Codegen<'_> {
         let slot = self.node(at)?;
         let next = self.b.label();
         let top = self.b.label();
+        if self.anchor_from_edges() {
+            self.anchor_from_edges = true;
+            self.set_bound(at, true);
+            self.steps(0)?;
+            self.set_bound(at, false);
+            self.b.place(next);
+            return Ok(());
+        }
         if let Some(id) = query.anchor_id {
             let r = self.literal(&Literal::Int(id));
             self.b.jump(Opcode::SeekRowid, slot.cursor, next, r);
@@ -325,17 +340,12 @@ impl Codegen<'_> {
         Ok(())
     }
 
-    /// Whether `index` holds every `edge` column the query reads of `rel`.
-    fn covers(&self, index: &EdgeIndex, rel: usize) -> bool {
+    /// Whether every place the query reads satisfies `ok`, filters aside.
+    fn all_reads(&self, ok: impl Fn(&Source) -> bool) -> bool {
         let query = self.query;
-        let has = |at: usize| index.columns.contains(&Some(at));
-        let ok = |source: &Source| match *source {
-            Source::Rel(r, at) if r == rel => has(at),
-            _ => true,
-        };
         let value = |value: &Value| match value {
             Value::Column(source) => ok(source),
-            Value::Sum(sum) => query.sums.get(*sum).is_some_and(|t| t.iter().all(ok)),
+            Value::Sum(sum) => query.sums.get(*sum).is_some_and(|t| t.iter().all(&ok)),
             Value::Call(call) => query
                 .calls
                 .get(*call)
@@ -344,16 +354,86 @@ impl Codegen<'_> {
         };
         let term = |term: &Term| term.all(&|source| ok(&source));
         query
-            .rel_filters
-            .get(rel)
-            .is_some_and(|f| f.iter().all(|f| has(f.column)))
-            && query
-                .comparisons
-                .iter()
-                .all(|c| ok(&c.left) && ok(&c.right))
+            .comparisons
+            .iter()
+            .all(|c| ok(&c.left) && ok(&c.right))
             && query.tests.iter().all(|t| term(&t.left) && term(&t.right))
             && query.outputs.iter().all(value)
             && query.sort.iter().all(|s| value(&s.value))
+    }
+
+    /// Whether `index` holds every `edge` column the query reads of `rel`.
+    fn covers(&self, index: &EdgeIndex, rel: usize) -> bool {
+        let has = |at: usize| index.columns.contains(&Some(at));
+        self.query
+            .rel_filters
+            .get(rel)
+            .is_some_and(|f| f.iter().all(|f| has(f.column)))
+            && self.all_reads(|source| match *source {
+                Source::Rel(r, at) if r == rel => has(at),
+                _ => true,
+            })
+    }
+
+    /// Whether all the query needs of the node in `slot` is its id, which the
+    /// relationship leading there already holds. Whether the node exists is
+    /// then tested once, on a whole match. Only where `edge` declares both
+    /// ends as integers: another type need not compare as a node id does.
+    fn id_only(&self, slot: usize) -> bool {
+        let edge = &self.graph.edge;
+        let integer = |name| {
+            column(edge, name)
+                .and_then(|at| edge.column_types.get(at))
+                .is_some_and(|t| matches!(affinity_of(t), Affinity::Integer))
+        };
+        let id = column(&self.graph.node, "id");
+        integer("src")
+            && integer("dst")
+            && self.query.nodes.get(slot).is_some_and(Vec::is_empty)
+            && self.all_reads(|source| match *source {
+                Source::Node(s, at) if s == slot => Some(at) == id,
+                _ => true,
+            })
+    }
+
+    /// Whether one walk of the first hop's index finds every anchor, saving a
+    /// scan of `node` and a seek per node.
+    fn anchor_from_edges(&self) -> bool {
+        let query = self.query;
+        query.anchor_id.is_none()
+            && query.anchor_key.is_none()
+            && self.id_only(query.anchor)
+            && query
+                .steps
+                .first()
+                .is_some_and(|s| s.from == query.anchor && s.direction != Direction::Either)
+            // Nothing is tested on the anchor alone.
+            && query
+                .comparisons
+                .iter()
+                .all(|c| self.depth(c.left).max(self.depth(c.right)) != 0)
+            && query
+                .tests
+                .iter()
+                .all(|t| self.term_depth(&t.left).max(self.term_depth(&t.right)) != 0)
+    }
+
+    /// Jumps to `fail` unless the nodes taken from `edge` alone exist.
+    fn exist(&mut self, fail: Label) -> Result<(), Error> {
+        let query = self.query;
+        for slot in 0..query.nodes.len() {
+            let taken = if slot == query.anchor {
+                self.anchor_from_edges
+            } else {
+                query.steps.iter().any(|s| s.to == slot) && self.id_only(slot)
+            };
+            if taken {
+                let node = self.node(slot)?;
+                self.b
+                    .jump(Opcode::SeekRowid, node.cursor, fail, node.rowid);
+            }
+        }
+        Ok(())
     }
 
     fn set_bound(&mut self, slot: usize, value: bool) {
@@ -443,8 +523,13 @@ impl Codegen<'_> {
             self.comparisons(k.saturating_add(1), next)?;
             self.steps(k.saturating_add(1))?;
         } else {
-            self.b.jump(Opcode::SeekRowid, to.cursor, next, far);
-            self.b.emit(Opcode::Rowid, to.cursor, to.rowid, 0);
+            if self.id_only(step.to) {
+                // Whether the node exists is tested once, on a whole match.
+                self.b.emit(Opcode::Copy, far, to.rowid, 0);
+            } else {
+                self.b.jump(Opcode::SeekRowid, to.cursor, next, far);
+                self.b.emit(Opcode::Rowid, to.cursor, to.rowid, 0);
+            }
             self.node_filters(step.to, next)?;
             self.set_bound(step.to, true);
             self.comparisons(k.saturating_add(1), next)?;
@@ -487,7 +572,11 @@ impl Codegen<'_> {
         self.b.once(open);
         let kind_column = column(&self.graph.edge, "kind").ok_or_else(internal)?;
         let far_column = column(&self.graph.edge, far_name).ok_or_else(internal)?;
-        let seek_kind = kind.filter(|_| index.by_kind);
+        // The first hop from an unfound anchor walks the whole index, its
+        // leading column naming the anchor.
+        let walk = (self.anchor_from_edges && !self.walked).then_some(from);
+        self.walked |= walk.is_some();
+        let seek_kind = kind.filter(|_| index.by_kind && walk.is_none());
         let len = if seek_kind.is_some() { 2 } else { 1 };
         let first = self.b.registers(len);
         self.b.emit(Opcode::Copy, from, first, 0);
@@ -498,11 +587,17 @@ impl Codegen<'_> {
         }
         let end = self.b.label();
         let top = self.b.label();
-        self.b
-            .jump_p4(Opcode::SeekIndexGE, cursor, end, first, key(len));
-        self.b.place(top);
-        self.b
-            .jump_p4(Opcode::IdxCompareGT, cursor, end, first, key(len));
+        if let Some(anchor) = walk {
+            self.b.jump(Opcode::Rewind, cursor, end, 0);
+            self.b.place(top);
+            self.b.emit(Opcode::Column, cursor, 0, anchor);
+        } else {
+            self.b
+                .jump_p4(Opcode::SeekIndexGE, cursor, end, first, key(len));
+            self.b.place(top);
+            self.b
+                .jump_p4(Opcode::IdxCompareGT, cursor, end, first, key(len));
+        }
         let rowid = self.b.register();
         self.b.emit(Opcode::IdxRowid, cursor, rowid, 0);
         // Reads an `edge` column from the row, or else from the index entry.
@@ -555,6 +650,7 @@ impl Codegen<'_> {
     fn matched(&mut self) -> Result<(), Error> {
         let skip = self.b.label();
         let query = self.query;
+        self.exist(skip)?;
         for path in &query.paths {
             self.path_test(path, skip)?;
         }
