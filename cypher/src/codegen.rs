@@ -40,7 +40,7 @@ struct Codegen<'a> {
     /// Whether the anchor is read from the first hop's index entries, not
     /// found in `node`.
     anchor_from_edges: bool,
-    /// Whether that walk has been opened.
+    /// Whether that walk has been opened, for the direction being expanded.
     walked: bool,
 }
 
@@ -397,7 +397,9 @@ impl Codegen<'_> {
     }
 
     /// Whether one walk of the first hop's index finds every anchor, saving a
-    /// scan of `node` and a seek per node.
+    /// scan of `node` and a seek per node. An undirected hop walks both
+    /// indexes, which meets the anchors in another order, so only a counting
+    /// query, whose rows are grouped, may do it.
     fn anchor_from_edges(&self) -> bool {
         let query = self.query;
         query.anchor_id.is_none()
@@ -406,7 +408,11 @@ impl Codegen<'_> {
             && query
                 .steps
                 .first()
-                .is_some_and(|s| s.from == query.anchor && s.direction != Direction::Either)
+                .is_some_and(|s| {
+                    s.from == query.anchor
+                        && (s.direction != Direction::Either
+                            || query.outputs.contains(&Value::Count))
+                })
             // Nothing is tested on the anchor alone.
             && query
                 .comparisons
@@ -457,6 +463,10 @@ impl Codegen<'_> {
         match step.direction {
             Direction::Either => {
                 self.expand(k, step, Direction::Out, false)?;
+                // The first hop's second loop walks its whole index too.
+                if k == 0 {
+                    self.walked = false;
+                }
                 // A self-loop was already matched going out.
                 self.expand(k, step, Direction::In, true)
             }

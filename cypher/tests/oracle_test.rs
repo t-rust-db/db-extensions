@@ -445,6 +445,62 @@ fn a_self_loop_matches_once_undirected() {
     assert_twins(&db, "MATCH (a)--(b) RETURN a.id, b.id", "SELECT 1, 1;");
 }
 
+/// An undirected count walks both edge indexes instead of scanning `node`: a
+/// self-loop still counts once, and an edge to a missing node not at all.
+#[test]
+fn an_undirected_count_from_the_edge_indexes() {
+    let db = Db::new(
+        SCHEMA,
+        "INSERT INTO node VALUES (1, 'u', 'a'), (2, 'u', 'b'), (3, 'u', 'c'), (4, 'u', 'd');
+         INSERT INTO edge(src, dst, kind) VALUES (1, 1, 'k'), (1, 2, 'k'), (2, 3, 'k'),
+             (3, 1, 'j'), (1, 99, 'k'), (99, 2, 'k'), (99, 99, 'k');",
+    );
+    // Each edge between real nodes from both of its ends, a self-loop once.
+    let ends = "WITH e AS (SELECT src, dst, kind FROM edge
+                    JOIN node x ON x.id = src JOIN node y ON y.id = dst),
+                both(a, b, src, dst, kind) AS (SELECT src, dst, src, dst, kind FROM e
+                    UNION ALL SELECT dst, src, src, dst, kind FROM e WHERE src <> dst)";
+    for (cypher, sql) in [
+        (
+            "MATCH (n)-[e]-() RETURN n.id, count(e)",
+            "SELECT a, count(*) FROM both GROUP BY a ORDER BY a;",
+        ),
+        (
+            "MATCH (n)-[e]-() RETURN n.id, count(e) AS degree ORDER BY degree DESC, n.id LIMIT 2",
+            "SELECT a, count(*) AS d FROM both GROUP BY a ORDER BY d DESC, a LIMIT 2;",
+        ),
+        (
+            "MATCH (n)-[e]-() RETURN count(e)",
+            "SELECT count(*) FROM both;",
+        ),
+        (
+            "MATCH (n)-[:j]-() RETURN n.id, count(*)",
+            "SELECT a, count(*) FROM both WHERE kind = 'j' GROUP BY a ORDER BY a;",
+        ),
+        (
+            "MATCH (n)-[]-()-[]-() RETURN n.id, count(*)",
+            "SELECT p.a, count(*) FROM both p JOIN both q ON q.a = p.b
+             WHERE NOT (p.src = q.src AND p.dst = q.dst AND p.kind = q.kind)
+             GROUP BY p.a ORDER BY p.a;",
+        ),
+    ] {
+        assert_twins(&db, cypher, &format!("{ends} {sql}"));
+    }
+    let rewinds = |query: &str| {
+        let program = compile(&db.open(), query).unwrap().program;
+        let count = program
+            .instructions
+            .iter()
+            .filter(|i| i.opcode == Opcode::Rewind)
+            .count();
+        count
+    };
+    // One per index. A query that returns the rows themselves still scans
+    // `node`, so their order does not change.
+    assert_eq!(rewinds("MATCH (n)-[e]-() RETURN count(e)"), 2);
+    assert_eq!(rewinds("MATCH (n)-[e]-() RETURN n.id"), 1);
+}
+
 #[test]
 fn extra_columns_are_properties() {
     let db = Db::new(
